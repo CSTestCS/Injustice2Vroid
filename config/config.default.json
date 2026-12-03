@@ -1,0 +1,74 @@
+{
+  "_readme": "Injustice2Vroid settings. Most of these can be changed in-game in the editor (F8). The file is reloaded automatically when saved.",
+  "replace": "player1",
+  "defaultAvatar": "",
+  "characterAvatars": {},
+  "hideOriginal": true,
+  "overlayKey": "F8",
+  "render": {
+    "depth": "auto",
+    "near": 10,
+    "lightDir": [-0.4, 0.6, -0.7],
+    "lightColor": [1, 1, 1],
+    "ambient": 0.4
+  },
+  "lipsync": {
+    "mode": "auto",
+    "gain": 1.0,
+    "minDb": -50,
+    "maxDb": -18
+  },
+  "basis": [0, 0, 1, -1, 0, 0, 0, 1, 0],
+  "unitScale": 100,
+  "up": [0, 0, 1],
+  "boneOverrides": {
+    "*": {}
+  },
+  "game": {
+    "_note": "Memory layout of Injustice 2 (Steam build). These values are NOT verified against the game - they must be filled in with a memory scanner. See docs/REVERSE_ENGINEERING.md. Until then the avatar is only shown in the editor preview.",
+    "enabled": true,
+    "globals": {
+      "fightGame": { "pattern": "", "ripOffset": 3, "instrSize": 7 },
+      "camera": { "pattern": "", "ripOffset": 3, "instrSize": 7 },
+      "names": { "pattern": "", "ripOffset": 3, "instrSize": 7 }
+    },
+    "players": [
+      { "base": "global:fightGame", "path": [], "field": "0x0", "type": "ptr" },
+      { "base": "global:fightGame", "path": [], "field": "0x0", "type": "ptr" }
+    ],
+    "meshComponent": { "path": [], "field": "0x0", "type": "ptr" },
+    "characterName": { "path": [], "field": "0x0", "type": "fname" },
+    "mesh": {
+      "spaceBases": "0x0",
+      "boneFormat": "atom32",
+      "componentToWorld": "0x0",
+      "componentToWorldFormat": "matrix",
+      "skeletalMesh": { "path": [], "field": "0x0" },
+      "hideWrites": []
+    },
+    "refSkeleton": {
+      "field": "0x0",
+      "stride": 0,
+      "name": "0x0",
+      "rotation": "0x0",
+      "position": "0x0",
+      "parent": "0x0",
+      "conjugateNonRoot": false
+    },
+    "names": {
+      "array": { "base": "global:names", "path": [], "field": "0x0", "type": "raw" },
+      "entryStringOffset": "0x10",
+      "encoding": "auto"
+    },
+    "inMatch": null,
+    "roundsLost": [null, null],
+    "speaking": [null, null],
+    "camera": {
+      "object": { "base": "global:camera", "path": [], "field": "0x0" },
+      "location": "0x0",
+      "rotation": "0x0",
+      "rotationType": "rotator_int",
+      "fov": "0x0"
+    }
+  }
+}

@@ -1,0 +1,102 @@
+#include "Util.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+namespace i2v {
+
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring w(size_t(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
+    return w;
+}
+
+std::string narrow(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+const std::string& modDir() {
+    static std::string dir = [] {
+        wchar_t buf[MAX_PATH * 2];
+        DWORD n = GetModuleFileNameW(nullptr, buf, DWORD(sizeof buf / sizeof buf[0]));
+        std::wstring exe(buf, n);
+        size_t slash = exe.find_last_of(L"\\/");
+        std::wstring d = (slash == std::wstring::npos ? L"." : exe.substr(0, slash)) + L"\\Injustice2Vroid\\";
+        CreateDirectoryW(d.c_str(), nullptr);
+        CreateDirectoryW((d + L"avatars").c_str(), nullptr);
+        return narrow(d);
+    }();
+    return dir;
+}
+
+bool fileExists(const std::string& p) {
+    DWORD a = GetFileAttributesW(widen(p).c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool readFileText(const std::string& p, std::string& out) {
+    std::ifstream f(widen(p).c_str(), std::ios::binary);
+    if (!f) return false;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+bool writeFileText(const std::string& p, const std::string& text) {
+    std::wstring tmp = widen(p + ".tmp");
+    {
+        std::ofstream f(tmp.c_str(), std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f << text;
+        if (!f) return false;
+    }
+    return MoveFileExW(tmp.c_str(), widen(p).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+long long fileTimestamp(const std::string& p) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(widen(p).c_str(), GetFileExInfoStandard, &d)) return 0;
+    return (long long)(((unsigned long long)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime);
+}
+
+namespace {
+std::mutex g_logMutex;
+std::deque<std::string> g_recent;
+FILE* g_logFile = nullptr;
+}
+
+void logf(const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[2200];
+    snprintf(line, sizeof line, "[%02d:%02d:%02d.%03d] %s", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (!g_logFile) g_logFile = _wfopen(widen(modDir() + "Injustice2Vroid.log").c_str(), L"w");
+    if (g_logFile) {
+        fprintf(g_logFile, "%s\n", line);
+        fflush(g_logFile);
+    }
+    g_recent.push_back(line);
+    while (g_recent.size() > 200) g_recent.pop_front();
+}
+
+std::deque<std::string> recentLog() {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    return g_recent;
+}
+
+}  // namespace i2v

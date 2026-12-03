@@ -1,0 +1,28 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 cmake
+      - name: Core + tests (Linux)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+      - name: Mod + installer (Windows, cross-compiled)
+        run: |
+          cmake -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DI2V_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win -j
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Injustice2Vroid-Setup
+          path: |
+            build-win/bin/Injustice2Vroid-Setup.exe
+            build-win/bin/Injustice2Vroid.dll
