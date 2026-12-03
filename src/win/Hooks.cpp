@@ -86,9 +86,20 @@ bool installHooks() {
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
+    // d3d11.dll is loaded at runtime: no load-time imports beyond core system DLLs.
+    HMODULE d3d = LoadLibraryW(L"d3d11.dll");
+    auto create = d3d ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(
+                            reinterpret_cast<void*>(GetProcAddress(d3d, "D3D11CreateDeviceAndSwapChain")))
+                      : nullptr;
+    if (!create) {
+        logf("hooks: d3d11.dll not available");
+        DestroyWindow(hwnd);
+        return false;
+    }
+    logf("hooks: creating a temporary Direct3D 11 device");
+    HRESULT hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
     if (FAILED(hr)) {
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
+        hr = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
     }
     if (FAILED(hr)) {
         logf("hooks: D3D11CreateDeviceAndSwapChain failed (0x%08lX)", hr);

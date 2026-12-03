@@ -45,6 +45,8 @@ class GameAdapter {
 public:
     ~GameAdapter();
     void configure(const Json& gameConfig);
+    // Finds every code pattern in the config ahead of time (slow; call from a worker thread).
+    static void prescan(const Json& gameConfig);
     void update();  // call once per frame from the render thread
 
     bool configured() const { return configured_; }
@@ -155,5 +157,6 @@ private:
 // Pattern scanning helpers (exposed for tests / tools).
 bool parsePattern(const std::string& text, std::vector<int>& bytes);  // -1 = wildcard
 uintptr_t findPattern(uintptr_t start, size_t size, const std::vector<int>& bytes);
+uintptr_t cachedPattern(const std::string& pattern);  // findPattern over the game exe, cached
 
 }  // namespace i2v

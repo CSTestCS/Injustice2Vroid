@@ -40,7 +40,7 @@ const std::string& modDir() {
 namespace {
 int g_guardLevel = 0;
 bool g_guardEntered = false;
-std::wstring guardPath() { return widen(modDir() + "crashguard.txt"); }
+std::wstring guardPath() { return widen(writableDir() + "crashguard.txt"); }
 }  // namespace
 
 int crashGuardEnter() {
@@ -96,6 +96,31 @@ long long fileTimestamp(const std::string& p) {
     return (long long)(((unsigned long long)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime);
 }
 
+bool dirWritable(const std::string& dir) {
+    std::wstring probe = widen(dir + "write.test");
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+const std::string& writableDir() {
+    // The mod folder, unless the game runs without permission to write there
+    // (e.g. Steam library under Program Files): then %LOCALAPPDATA%\Injustice2Vroid.
+    static std::string dir = [] {
+        if (dirWritable(modDir())) return modDir();
+        wchar_t buf[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        if (!n || n >= MAX_PATH) return modDir();
+        std::wstring d = std::wstring(buf) + L"\\Injustice2Vroid\\";
+        CreateDirectoryW(d.c_str(), nullptr);
+        return narrow(d);
+    }();
+    return dir;
+}
+
+std::string logPath() { return writableDir() + "Injustice2Vroid.log"; }
+
 namespace {
 std::mutex g_logMutex;
 std::deque<std::string> g_recent;
@@ -113,7 +138,7 @@ void logf(const char* fmt, ...) {
     char line[2200];
     snprintf(line, sizeof line, "[%02d:%02d:%02d.%03d] %s", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
     std::lock_guard<std::mutex> lock(g_logMutex);
-    if (!g_logFile) g_logFile = _wfopen(widen(modDir() + "Injustice2Vroid.log").c_str(), L"w");
+    if (!g_logFile) g_logFile = _wfopen(widen(logPath()).c_str(), L"w");
     if (g_logFile) {
         fprintf(g_logFile, "%s\n", line);
         fflush(g_logFile);

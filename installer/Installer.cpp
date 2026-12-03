@@ -5,6 +5,7 @@
 //  * Lets the player pick their VRoid avatar (.vrm) and makes it the default.
 //  * Running it again offers update / uninstall.
 #include <windows.h>
+#include <aclapi.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -183,6 +184,34 @@ bool uninstall(const std::wstring& exeDir) {
 
 }  // namespace
 
+// Adds an inheritable "Modify" entry for the local Users group to a folder.
+static bool grantUsersModify(const std::wstring& dir) {
+    PSID users = nullptr;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &users)) return false;
+    PACL oldDacl = nullptr, newDacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    bool ok = false;
+    if (GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldDacl, nullptr, &sd) == ERROR_SUCCESS) {
+        EXPLICIT_ACCESSW ea{};
+        ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_GROUP;
+        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(users);
+        if (SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS) {
+            // Also propagates the inheritable entry to existing files and subfolders.
+            ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                       newDacl, nullptr) == ERROR_SUCCESS;
+            LocalFree(newDacl);
+        }
+        LocalFree(sd);
+    }
+    FreeSid(users);
+    return ok;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     bool quietUninstall = cmdLine && wcsstr(cmdLine, L"/uninstall");
@@ -262,6 +291,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     marker.set("dll", narrow(dll));
     std::string mtext = marker.dump(2);
     writeBytes(modDir + L"\\installed.json", mtext.data(), mtext.size());
+
+    // The game runs without admin rights; let it write its log, settings and profiles here
+    // (Steam libraries are often under Program Files).
+    if (!grantUsersModify(modDir))
+        message(L"Warning: could not give the game write access to\n" + modDir +
+                    L"\nSettings may not be saved. The log is written to %LOCALAPPDATA%\\Injustice2Vroid instead.",
+                MB_OK | MB_ICONWARNING);
 
     message(L"Done!\n\nStart Injustice 2 from Steam. Press F8 in-game to open the avatar editor "
             L"(choose avatars, adjust materials, define clothing that can be lost).\n\n"

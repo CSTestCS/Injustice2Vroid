@@ -165,7 +165,14 @@ uintptr_t findPattern(uintptr_t start, size_t size, const std::vector<int>& p) {
                                 PAGE_EXECUTE_WRITECOPY;
         bool readable = mbi.State == MEM_COMMIT && (mbi.Protect & kReadable) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
         if (readable && re - rs >= n) {
+            size_t first = 0;
+            while (first < n && p[first] < 0) ++first;
             for (uintptr_t a = rs; a + n <= re; ++a) {
+                if (first < n) {  // jump to the next occurrence of the first fixed byte
+                    const void* hit = std::memchr(mem + (a - start) + first, p[first], size_t(re - a) - first - (n - first - 1));
+                    if (!hit) break;
+                    a = uintptr_t(static_cast<const uint8_t*>(hit) - first - mem) + start;
+                }
                 size_t k = 0;
                 const uint8_t* m = mem + (a - start);
                 for (; k < n; ++k)
@@ -176,6 +183,47 @@ uintptr_t findPattern(uintptr_t start, size_t size, const std::vector<int>& p) {
         cur = uintptr_t(mbi.BaseAddress) + mbi.RegionSize;
     }
     return 0;
+}
+
+// Several entries share a pattern, and config reloads rescan: cache results (code does not move).
+namespace {
+std::mutex g_patternMutex;
+std::map<std::string, uintptr_t> g_patternCache;
+
+void collectPatterns(const Json& j, std::vector<std::string>& out) {
+    if (j.isObject()) {
+        for (auto& kv : j.members()) {
+            if (kv.first == "pattern" && kv.second.isString() && !kv.second.str().empty()) out.push_back(kv.second.str());
+            else collectPatterns(kv.second, out);
+        }
+    } else if (j.isArray()) {
+        for (auto& v : j.items()) collectPatterns(v, out);
+    }
+}
+}  // namespace
+
+uintptr_t cachedPattern(const std::string& pat) {
+    {
+        std::lock_guard<std::mutex> lock(g_patternMutex);
+        auto it = g_patternCache.find(pat);
+        if (it != g_patternCache.end()) return it->second;
+    }
+    std::vector<int> bytes;
+    if (!parsePattern(pat, bytes)) return 0;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(uintptr_t(exe) + reinterpret_cast<const IMAGE_DOS_HEADER*>(exe)->e_lfanew);
+    DWORD t0 = GetTickCount();
+    uintptr_t m = findPattern(uintptr_t(exe), nt->OptionalHeader.SizeOfImage, bytes);
+    logf("game: pattern %.24s... %s (%lu ms)", pat.c_str(), m ? "found" : "NOT found", GetTickCount() - t0);
+    std::lock_guard<std::mutex> lock(g_patternMutex);
+    g_patternCache[pat] = m;
+    return m;
+}
+
+void GameAdapter::prescan(const Json& gameConfig) {
+    std::vector<std::string> pats;
+    collectPatterns(gameConfig, pats);
+    for (auto& p : pats) cachedPattern(p);
 }
 
 GameAdapter::~GameAdapter() {
@@ -241,14 +289,10 @@ void GameAdapter::configure(const Json& g) {
 
     if (!g["enabled"].b(true)) { diag_.push_back("game adapter disabled in config.json"); return; }
 
-    // Several entries share a pattern, and config reloads rescan: cache results (code does not move).
-    static std::map<std::string, uintptr_t> patternCache;
     auto scan = [&](const std::string& pat, std::string& err) -> uintptr_t {
         std::vector<int> bytes;
         if (!parsePattern(pat, bytes)) { err = "bad pattern"; return 0; }
-        auto it = patternCache.find(pat);
-        uintptr_t m = it != patternCache.end() ? it->second : findPattern(moduleBase_, moduleSize_, bytes);
-        patternCache[pat] = m;
+        uintptr_t m = cachedPattern(pat);
         if (!m) err = "pattern not found (game updated?)";
         return m;
     };

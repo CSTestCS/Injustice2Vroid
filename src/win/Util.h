@@ -13,6 +13,9 @@ std::string narrow(const std::wstring& w);
 
 // <game exe dir>\Injustice2Vroid\ (with trailing backslash), UTF-8.
 const std::string& modDir();
+// The mod folder if the game may write to it, else %LOCALAPPDATA%\Injustice2Vroid\.
+const std::string& writableDir();
+std::string logPath();
 bool fileExists(const std::string& utf8Path);
 bool readFileText(const std::string& utf8Path, std::string& out);
 bool writeFileText(const std::string& utf8Path, const std::string& text);

@@ -14,18 +14,45 @@ namespace {
 
 HMODULE g_realDinput = nullptr;
 
+// The game's main window (Unreal Engine 3 class name). Hooking only after it
+// exists keeps the mod out of the game's start-up (splash screen, loading).
+bool gameWindowReady() {
+    struct Ctx { DWORD pid; bool found; } ctx{GetCurrentProcessId(), false};
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (pid != c->pid || !IsWindowVisible(h)) return TRUE;
+            wchar_t cls[128] = {};
+            GetClassNameW(h, cls, 127);
+            if (wcsstr(cls, L"LaunchUnrealUWindowsClient")) {
+                c->found = true;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
 DWORD WINAPI initThread(LPVOID) {
-    // Give the game a moment to load its own D3D runtime before probing it.
-    Sleep(1500);
-    i2v::logf("Injustice2Vroid starting (mod folder: %s)", i2v::modDir().c_str());
+    i2v::logf("Injustice2Vroid loaded (mod folder: %s, log: %s)", i2v::modDir().c_str(), i2v::logPath().c_str());
     int level = i2v::crashGuardEnter();
     if (level >= 2) {
         i2v::logf("SAFE MODE: the game did not exit cleanly twice in a row with the mod active. "
-                  "The mod stays inactive this time. Delete %scrashguard.txt to retry.", i2v::modDir().c_str());
+                  "The mod stays inactive this time. Delete crashguard.txt next to this log to retry.");
         return 0;
     }
     if (level == 1)
         i2v::logf("SAFE MODE: the last start did not exit cleanly - reading game memory is disabled for this run");
+    i2v::logf("waiting for the game window...");
+    DWORD start = GetTickCount();
+    while (!gameWindowReady() && GetTickCount() - start < 180000) Sleep(500);
+    i2v::logf(gameWindowReady() ? "game window found after %lu ms" : "game window not found after %lu ms - continuing anyway",
+              GetTickCount() - start);
+    Sleep(3000);
+    if (level == 0) i2v::Mod::get().prescan();  // pattern scanning here, not on the render thread
     for (int attempt = 0; attempt < 10 && !i2v::installHooks(); ++attempt) Sleep(1000);
     return 0;
 }

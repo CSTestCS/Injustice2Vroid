@@ -56,6 +56,10 @@ public:
 private:
     Mod() = default;
     bool initialize(IDXGISwapChain* swap);
+public:
+    // Scans the game code for the configured patterns (worker thread, before hooking).
+    void prescan();
+private:
     void loadConfig();
     void saveConfig();
     void ensureDefaults();

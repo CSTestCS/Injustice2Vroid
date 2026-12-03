@@ -295,10 +295,30 @@ void Mod::loseClothing(AvatarInstance& inst) {
     }
 }
 
+void Mod::prescan() {
+    try {
+        Json def = Json::parse(kDefaultConfig);
+        Json game = def["game"];
+        std::string text;
+        if (readFileText(modDir() + "config.json", text)) {
+            Json user = Json::parse(text);
+            if (user["game"]["layoutVersion"].i(0) >= def["game"]["layoutVersion"].i(0)) game = user["game"];
+        }
+        if (!game["enabled"].b(true)) return;
+        DWORD t0 = GetTickCount();
+        GameAdapter::prescan(game);
+        logf("game: code patterns scanned in %lu ms", GetTickCount() - t0);
+    } catch (const std::exception& e) {
+        logf("prescan: %s", e.what());
+    }
+}
+
 // ------------------------------------------------------------------ frame
 bool Mod::initialize(IDXGISwapChain* swap) {
+    logf("init: first frame - loading config");
     swap_ = swap;
     loadConfig();
+    logf("init: config loaded, creating renderer");
     std::string err;
     if (!renderer_.init(swap, err)) {
         logf("renderer: init failed: %s", err.c_str());
@@ -307,10 +327,11 @@ bool Mod::initialize(IDXGISwapChain* swap) {
     DXGI_SWAP_CHAIN_DESC sd;
     swap->GetDesc(&sd);
     hwnd_ = sd.OutputWindow;
+    logf("init: renderer ready, starting editor UI");
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    static std::string iniPath = modDir() + "imgui.ini";
+    static std::string iniPath = writableDir() + "imgui.ini";
     io.IniFilename = iniPath.c_str();
     ImGui::StyleColorsDark();
     ImGui_ImplWin32_Init(hwnd_);
@@ -318,6 +339,7 @@ bool Mod::initialize(IDXGISwapChain* swap) {
     g_orig = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hookedWndProc)));
     origWndProc_ = g_orig;
     refSkeleton_ = makeReferenceSkeleton(180.0f);
+    logf("init: editor ready, starting audio capture");
     if (config_["lipsync"]["mode"].str("auto") != "off") audio_.start();
     editPath_ = absPath(config_["defaultAvatar"].str());
     logf("Injustice2Vroid initialised (%ux%u). Press %s for the editor.", sd.BufferDesc.Width, sd.BufferDesc.Height,
