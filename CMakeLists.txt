@@ -72,7 +72,8 @@ if(WIN32)
   target_compile_definitions(Injustice2Vroid PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
   target_link_libraries(Injustice2Vroid PRIVATE i2v_core uuid user32 imm32)
   if(MINGW)
-    target_link_options(Injustice2Vroid PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
+    target_link_options(Injustice2Vroid PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>
+      -Wl,-Map=${CMAKE_BINARY_DIR}/Injustice2Vroid.map)
   endif()
 
   add_executable(Injustice2Vroid-Setup WIN32 installer/Installer.cpp installer/installer.rc)

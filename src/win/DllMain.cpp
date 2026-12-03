@@ -14,23 +14,33 @@ namespace {
 
 HMODULE g_realDinput = nullptr;
 
-// Minimal start-up trace in %TEMP%\Injustice2Vroid-boot.log, written with plain
-// kernel32 calls only, so it works inside DllMain and before anything else runs.
-void boot(const char* msg) {
-    wchar_t dir[MAX_PATH];
-    DWORD n = GetTempPathW(MAX_PATH, dir);
-    if (!n || n > MAX_PATH - 32) return;
-    lstrcatW(dir, L"Injustice2Vroid-boot.log");
-    HANDLE h = CreateFileW(dir, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    char line[512];
-    int len = wsprintfA(line, "[%02d:%02d:%02d.%03d pid %lu tid %lu] %s\r\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                        GetCurrentProcessId(), GetCurrentThreadId(), msg);
-    DWORD written = 0;
-    WriteFile(h, line, DWORD(len), &written, nullptr);
-    CloseHandle(h);
+void boot(const char* msg) { i2v::bootTrace(msg); }
+
+HMODULE g_self = nullptr;
+HANDLE g_initThread = nullptr;
+volatile LONG g_hooksStarted = 0;
+DWORD g_initTid = 0;
+volatile LONG g_exceptionsLogged = 0;
+
+// Logs exceptions raised on the mod's start-up thread or inside the mod's code,
+// so a thread that dies silently leaves a trace. Never handles them.
+LONG CALLBACK exceptionTrace(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+    uintptr_t addr = uintptr_t(r->ExceptionAddress);
+    uintptr_t base = uintptr_t(g_self);
+    IMAGE_NT_HEADERS* nt = base ? reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew) : nullptr;
+    bool inMod = nt && addr >= base && addr < base + nt->OptionalHeader.SizeOfImage;
+    bool onInit = GetCurrentThreadId() == g_initTid;
+    // Ignore C++ exceptions and debugger notifications from the game's own code.
+    if ((inMod || onInit) && r->ExceptionCode != 0x406D1388 && r->ExceptionCode != DBG_PRINTEXCEPTION_C &&
+        InterlockedIncrement(&g_exceptionsLogged) <= 20) {
+        char msg[200];
+        wsprintfA(msg, "EXCEPTION 0x%08lX at %s+0x%lX (thread %s), info %p %p", r->ExceptionCode, inMod ? "mod" : "other",
+                  DWORD(inMod ? addr - base : addr), onInit ? "init" : "game", reinterpret_cast<void*>(r->NumberParameters > 0 ? r->ExceptionInformation[0] : 0),
+                  reinterpret_cast<void*>(r->NumberParameters > 1 ? r->ExceptionInformation[1] : 0));
+        boot(msg);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // The game's main window (Unreal Engine 3 class name). Hooking only after it
@@ -56,10 +66,15 @@ bool gameWindowReady() {
 }
 
 DWORD WINAPI initThread(LPVOID) {
+    g_initTid = GetCurrentThreadId();
     boot("init thread started");
-    boot("opening log");
-    i2v::logf("Injustice2Vroid loaded (mod folder: %s, log: %s)", i2v::modDir().c_str(), i2v::logPath().c_str());
+    i2v::initPaths();
+    boot(("mod folder: " + i2v::modDir()).c_str());
+    boot(("log: " + i2v::logPath()).c_str());
+    i2v::logf("Injustice2Vroid loaded (mod folder: %s)", i2v::modDir().c_str());
+    boot("log opened");
     int level = i2v::crashGuardEnter();
+    boot(level ? "crash guard: previous start did not exit cleanly" : "crash guard: ok");
     if (level >= 2) {
         i2v::logf("SAFE MODE: the game did not exit cleanly twice in a row with the mod active. "
                   "The mod stays inactive this time. Delete crashguard.txt next to this log to retry.");
@@ -73,9 +88,12 @@ DWORD WINAPI initThread(LPVOID) {
     i2v::logf(gameWindowReady() ? "game window found after %lu ms" : "game window not found after %lu ms - continuing anyway",
               GetTickCount() - start);
     Sleep(3000);
+    boot("game window wait finished, scanning game code");
     if (level == 0) i2v::Mod::get().prescan();  // pattern scanning here, not on the render thread
+    boot("game code scan finished");
     boot("installing Direct3D hooks");
-    for (int attempt = 0; attempt < 10 && !i2v::installHooks(); ++attempt) Sleep(1000);
+    if (InterlockedExchange(&g_hooksStarted, 1) == 0)
+        for (int attempt = 0; attempt < 10 && !i2v::installHooks(); ++attempt) Sleep(1000);
     boot("init thread done");
     return 0;
 }
@@ -121,7 +139,28 @@ static Fn real(const char* name) {
 
 extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE inst, DWORD version, REFIID riid, LPVOID* out, LPUNKNOWN outer) {
     static bool once = false;
-    if (!once) { once = true; boot("game called DirectInput8Create"); }
+    if (!once) {
+        once = true;
+        boot("game called DirectInput8Create");
+        if (g_initThread) {
+            DWORD code = 0;
+            bool gone = WaitForSingleObject(g_initThread, 0) == WAIT_OBJECT_0;
+            GetExitCodeThread(g_initThread, &code);
+            char msg[160];
+            wsprintfA(msg, "init thread %s (exit code 0x%08lX)", gone ? "has ENDED" : "is still running", code);
+            boot(msg);
+            if (gone && code != 0) {
+                // The start-up thread was terminated or crashed: start the mod from the game's own thread.
+                boot("fallback: starting the mod from the game thread");
+                i2v::initPaths();
+                i2v::logf("Injustice2Vroid loaded (fallback start; mod folder: %s)", i2v::modDir().c_str());
+                if (i2v::crashGuardEnter() < 2 && InterlockedExchange(&g_hooksStarted, 1) == 0) {
+                    bool ok = i2v::installHooks();
+                    boot(ok ? "fallback: Direct3D hooks installed" : "fallback: Direct3D hooks FAILED");
+                }
+            }
+        }
+    }
     auto fn = real<HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN)>("DirectInput8Create");
     return fn ? fn(inst, version, riid, out, outer) : E_FAIL;
 }
@@ -149,6 +188,7 @@ extern "C" const void* WINAPI GetdfDIJoystick() {
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
+        g_self = inst;
         boot(reserved ? "DllMain: loaded at process start" : "DllMain: loaded later (LoadLibrary)");
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -160,9 +200,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         } else if (GetFileAttributesW(L"Injustice2Vroid.disable") != INVALID_FILE_ATTRIBUTES || disableFileNextToExe()) {
             boot("Injustice2Vroid.disable found: forwarding DirectInput only, mod inactive");
         } else {
-            HANDLE t = CreateThread(nullptr, 0, initThread, nullptr, 0, nullptr);
-            boot(t ? "DllMain: init thread created" : "DllMain: CreateThread FAILED");
-            if (t) CloseHandle(t);
+            AddVectoredExceptionHandler(0, exceptionTrace);
+            g_initThread = CreateThread(nullptr, 0, initThread, nullptr, 0, nullptr);
+            boot(g_initThread ? "DllMain: init thread created" : "DllMain: CreateThread FAILED");
         }
         boot("DllMain: done");
     } else if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
