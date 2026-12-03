@@ -6,9 +6,9 @@
 2. Run it. It finds Injustice 2 through Steam, installs the mod and lets you pick a `.vrm` avatar.
 3. Start the game and press **F8**.
 
-Built from commit `873afab`.
+Built from commit `4373b3a`.
 
-SHA-256: `bb6c1bc1ba977bd0e897bca584032c8343d9bdb39e99f872bf81aa8282b0ee85`
+SHA-256: `9a860fc6142b4b097f66a2a7feb606488521aef590d6a56479f0ed27c9ca1523`
 
 Windows SmartScreen may warn because the file is unsigned. Choose **More info → Run anyway**.
 
