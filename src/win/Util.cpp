@@ -37,6 +37,34 @@ const std::string& modDir() {
     return dir;
 }
 
+namespace {
+int g_guardLevel = 0;
+bool g_guardEntered = false;
+std::wstring guardPath() { return widen(modDir() + "crashguard.txt"); }
+}  // namespace
+
+int crashGuardEnter() {
+    int level = 0;
+    if (FILE* f = _wfopen(guardPath().c_str(), L"r")) {
+        if (std::fscanf(f, "%d", &level) != 1) level = 1;
+        std::fclose(f);
+    }
+    g_guardLevel = level;
+    g_guardEntered = true;
+    if (FILE* f = _wfopen(guardPath().c_str(), L"w")) {
+        std::fprintf(f, "%d\n", level + 1);
+        std::fclose(f);
+    }
+    return level;
+}
+
+int crashGuardLevel() { return g_guardLevel; }
+
+void crashGuardLeave() {
+    // Only the process that recorded the start may clear it (not e.g. a crash reporter).
+    if (g_guardEntered) DeleteFileW(guardPath().c_str());
+}
+
 bool fileExists(const std::string& p) {
     DWORD a = GetFileAttributesW(widen(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);

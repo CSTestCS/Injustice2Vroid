@@ -19,6 +19,13 @@ bool writeFileText(const std::string& utf8Path, const std::string& text);
 long long fileTimestamp(const std::string& utf8Path);
 
 void logf(const char* fmt, ...);
+
+// Crash guard: counts consecutive starts that did not end cleanly.
+// crashGuardEnter() returns the count before this start (0 = last run was fine)
+// and records this start; crashGuardLeave() clears it on a clean exit.
+int crashGuardEnter();
+int crashGuardLevel();
+void crashGuardLeave();
 // Last lines of the log, for the in-game console.
 std::deque<std::string> recentLog();
 

@@ -161,7 +161,9 @@ uintptr_t findPattern(uintptr_t start, size_t size, const std::vector<int>& p) {
         if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof mbi)) break;
         uintptr_t rs = std::max<uintptr_t>(cur, uintptr_t(mbi.BaseAddress));
         uintptr_t re = std::min<uintptr_t>(end, uintptr_t(mbi.BaseAddress) + mbi.RegionSize);
-        bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && mbi.Protect != 0;
+        const DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                PAGE_EXECUTE_WRITECOPY;
+        bool readable = mbi.State == MEM_COMMIT && (mbi.Protect & kReadable) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
         if (readable && re - rs >= n) {
             for (uintptr_t a = rs; a + n <= re; ++a) {
                 size_t k = 0;

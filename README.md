@@ -104,6 +104,11 @@ cmake --build build-win -j   # -> build-win/bin/Injustice2Vroid-Setup.exe
 
 Optional: `I2V_SAMPLE_VRMS="a.vrm;b.vrm" ./build/bin/i2v_tests` also fits real avatars. `./build/bin/pose_render avatar.vrm out.ppm` renders an avatar in three poses for a visual check.
 
+## Troubleshooting
+
+- **The game doesn't start.** Run the setup again and choose uninstall: the game starts again without the mod. Then please send `Binaries\Retail\Injustice2Vroid\Injustice2Vroid.log` (if it exists) and any error message Windows showed.
+- **Safe mode.** If the game didn't exit cleanly while the mod was active, the next start doesn't read game memory (the editor still works). After a second unclean exit in a row, the mod stays completely inactive for one start. Delete `Injustice2Vroid\crashguard.txt` to reset this. The log says which mode is active.
+
 ## Known limitations
 - The game memory layout is untested; round loss and speaker detection are not mapped yet (see above).
 - The avatar is drawn at the end of the frame, so it can cover HUD elements near the characters.

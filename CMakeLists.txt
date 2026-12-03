@@ -51,6 +51,7 @@ if(WIN32)
   set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
   add_library(Injustice2Vroid SHARED
     src/win/AudioCapture.cpp
+    src/win/D3DCompilerShim.cpp
     src/win/DllMain.cpp
     src/win/GameAdapter.cpp
     src/win/Hooks.cpp
@@ -68,7 +69,7 @@ if(WIN32)
   set_target_properties(Injustice2Vroid PROPERTIES PREFIX "" OUTPUT_NAME "Injustice2Vroid")
   target_include_directories(Injustice2Vroid PRIVATE ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR})
   target_compile_definitions(Injustice2Vroid PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-  target_link_libraries(Injustice2Vroid PRIVATE i2v_core d3d11 dxgi d3dcompiler_47 ole32 windowscodecs uuid shell32 user32 imm32 dwmapi)
+  target_link_libraries(Injustice2Vroid PRIVATE i2v_core d3d11 dxgi ole32 windowscodecs uuid shell32 user32 imm32 dwmapi)
   if(MINGW)
     target_link_options(Injustice2Vroid PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
   endif()

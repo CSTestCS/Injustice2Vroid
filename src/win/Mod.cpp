@@ -71,7 +71,13 @@ void Mod::loadConfig() {
     visemes_.settings.gain = ls["gain"].f(1.0f);
     visemes_.settings.minDb = ls["minDb"].f(-50.0f);
     visemes_.settings.maxDb = ls["maxDb"].f(-18.0f);
-    adapter_.configure(config_["game"]);
+    if (crashGuardLevel() >= 1) {
+        Json off = Json::parse("{\"enabled\": false}");
+        adapter_.configure(off);
+        status_ = "Safe mode: the last start did not exit cleanly, so game memory is not read this time (see log).";
+    } else {
+        adapter_.configure(config_["game"]);
+    }
 }
 
 void Mod::ensureDefaults() {
