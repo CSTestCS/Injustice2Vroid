@@ -107,7 +107,9 @@ Optional: `I2V_SAMPLE_VRMS="a.vrm;b.vrm" ./build/bin/i2v_tests` also fits real a
 ## Troubleshooting
 
 - **Where's the log?** `Binaries\Retail\Injustice2Vroid\Injustice2Vroid.log`. If the game isn't allowed to write there, it goes to `%LOCALAPPDATA%\Injustice2Vroid\Injustice2Vroid.log` instead. Paste that path into Explorer's address bar to open it.
-- **The game doesn't start.** Run the setup again and choose uninstall: the game starts again without the mod. Then please send the log and any error message Windows showed.
+- **Start-up trace.** `%TEMP%\Injustice2Vroid-boot.log` gets a line the moment Windows loads the mod and at each start-up step, even before the main log exists.
+- **Turning the mod off without uninstalling.** Create an empty file `Injustice2Vroid.disable` in `Binaries\Retail`. The DLL then only passes DirectInput through to Windows.
+- **The game doesn't start.** Run the setup again and choose uninstall: the game starts again without the mod. Then please send both logs and any error message Windows showed.
 - **What the mod does at startup.** Nothing until the game's main window appears. Then it scans the game code (on its own thread) and hooks Direct3D. Each step is logged with a timestamp, so the last line shows where a hang happened.
 - **Safe mode.** If the game didn't exit cleanly while the mod was active, the next start doesn't read game memory (the editor still works). After a second unclean exit in a row, the mod stays completely inactive for one start. Delete `crashguard.txt` (next to the log) to reset this.
 

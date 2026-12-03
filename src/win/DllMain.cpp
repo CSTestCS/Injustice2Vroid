@@ -14,6 +14,25 @@ namespace {
 
 HMODULE g_realDinput = nullptr;
 
+// Minimal start-up trace in %TEMP%\Injustice2Vroid-boot.log, written with plain
+// kernel32 calls only, so it works inside DllMain and before anything else runs.
+void boot(const char* msg) {
+    wchar_t dir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (!n || n > MAX_PATH - 32) return;
+    lstrcatW(dir, L"Injustice2Vroid-boot.log");
+    HANDLE h = CreateFileW(dir, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[512];
+    int len = wsprintfA(line, "[%02d:%02d:%02d.%03d pid %lu tid %lu] %s\r\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                        GetCurrentProcessId(), GetCurrentThreadId(), msg);
+    DWORD written = 0;
+    WriteFile(h, line, DWORD(len), &written, nullptr);
+    CloseHandle(h);
+}
+
 // The game's main window (Unreal Engine 3 class name). Hooking only after it
 // exists keeps the mod out of the game's start-up (splash screen, loading).
 bool gameWindowReady() {
@@ -37,6 +56,8 @@ bool gameWindowReady() {
 }
 
 DWORD WINAPI initThread(LPVOID) {
+    boot("init thread started");
+    boot("opening log");
     i2v::logf("Injustice2Vroid loaded (mod folder: %s, log: %s)", i2v::modDir().c_str(), i2v::logPath().c_str());
     int level = i2v::crashGuardEnter();
     if (level >= 2) {
@@ -53,8 +74,21 @@ DWORD WINAPI initThread(LPVOID) {
               GetTickCount() - start);
     Sleep(3000);
     if (level == 0) i2v::Mod::get().prescan();  // pattern scanning here, not on the render thread
+    boot("installing Direct3D hooks");
     for (int attempt = 0; attempt < 10 && !i2v::installHooks(); ++attempt) Sleep(1000);
+    boot("init thread done");
     return 0;
+}
+
+// "Injustice2Vroid.disable" next to the game exe turns the mod off (pure dinput8 pass-through).
+bool disableFileNextToExe() {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (!slash || (slash - path) + 26 >= MAX_PATH) return false;
+    lstrcpyW(slash + 1, L"Injustice2Vroid.disable");
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
 bool isGameProcess() {
@@ -86,6 +120,8 @@ static Fn real(const char* name) {
 }
 
 extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE inst, DWORD version, REFIID riid, LPVOID* out, LPUNKNOWN outer) {
+    static bool once = false;
+    if (!once) { once = true; boot("game called DirectInput8Create"); }
     auto fn = real<HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN)>("DirectInput8Create");
     return fn ? fn(inst, version, riid, out, outer) : E_FAIL;
 }
@@ -113,10 +149,22 @@ extern "C" const void* WINAPI GetdfDIJoystick() {
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
-        if (isGameProcess()) {
+        boot(reserved ? "DllMain: loaded at process start" : "DllMain: loaded later (LoadLibrary)");
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        char exeA[MAX_PATH * 2] = {};
+        WideCharToMultiByte(CP_UTF8, 0, exe, -1, exeA, sizeof exeA - 1, nullptr, nullptr);
+        boot(exeA);
+        if (!isGameProcess()) {
+            boot("not the game process: forwarding DirectInput only");
+        } else if (GetFileAttributesW(L"Injustice2Vroid.disable") != INVALID_FILE_ATTRIBUTES || disableFileNextToExe()) {
+            boot("Injustice2Vroid.disable found: forwarding DirectInput only, mod inactive");
+        } else {
             HANDLE t = CreateThread(nullptr, 0, initThread, nullptr, 0, nullptr);
+            boot(t ? "DllMain: init thread created" : "DllMain: CreateThread FAILED");
             if (t) CloseHandle(t);
         }
+        boot("DllMain: done");
     } else if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
         i2v::crashGuardLeave();  // normal process exit: not a crash
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {

@@ -2,6 +2,8 @@
 // chain and immediate context classes (no code patching, so it coexists with
 // overlays such as Steam's that detour the same functions).
 #include <windows.h>
+
+#include <atomic>
 #include <d3d11.h>
 #include <dxgi.h>
 
@@ -21,15 +23,17 @@ ResizeFn g_resize = nullptr;
 ClearDepthFn g_clearDepth = nullptr;
 void** g_swapVtbl = nullptr;
 void** g_ctxVtbl = nullptr;
-thread_local bool g_inHook = false;
+// Re-entrancy guard (the mod's own rendering must not re-enter the hook). Thread id
+// instead of thread_local: no TLS machinery in a DLL loaded during process start-up.
+std::atomic<DWORD> g_hookThread{0};
 
 constexpr int kPresent = 8, kResizeBuffers = 13, kClearDepthStencilView = 53;
 
 HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    if (!g_inHook && !(flags & DXGI_PRESENT_TEST)) {
-        g_inHook = true;
+    if (g_hookThread.load() != GetCurrentThreadId() && !(flags & DXGI_PRESENT_TEST)) {
+        g_hookThread = GetCurrentThreadId();
         Mod::get().onPresent(sc);
-        g_inHook = false;
+        g_hookThread = 0;
     }
     return g_present(sc, sync, flags);
 }
@@ -40,7 +44,7 @@ HRESULT STDMETHODCALLTYPE hkResize(IDXGISwapChain* sc, UINT n, UINT w, UINT h, D
 }
 
 void STDMETHODCALLTYPE hkClearDepth(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil) {
-    if (!g_inHook) Mod::get().onClearDepth(ctx, dsv, flags, depth);
+    if (g_hookThread.load() != GetCurrentThreadId()) Mod::get().onClearDepth(ctx, dsv, flags, depth);
     g_clearDepth(ctx, dsv, flags, depth, stencil);
 }
 
