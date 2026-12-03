@@ -22,6 +22,7 @@ add_library(i2v_core STATIC
   src/core/Avatar.cpp
   src/core/BoneMap.cpp
   src/core/Json.cpp
+  src/core/LayoutProbe.cpp
   src/core/Profile.cpp
   src/core/ReferenceSkeleton.cpp
   src/core/Retarget.cpp

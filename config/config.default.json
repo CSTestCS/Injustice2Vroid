@@ -25,50 +25,65 @@
     "*": {}
   },
   "game": {
-    "_note": "Memory layout of Injustice 2 (Steam build). These values are NOT verified against the game - they must be filled in with a memory scanner. See docs/REVERSE_ENGINEERING.md. Until then the avatar is only shown in the editor preview.",
+    "_note": "Injustice 2 (Steam, x64) memory layout. Patterns and offsets come from the public I2Hook source by ermaccer (https://github.com/ermaccer/I2Hook). They have NOT been tested with this mod; check the Game tab (F8) in a fight. Structure details I2Hook does not cover (reference skeleton, world transform, bone space) are found at runtime by the layout probes. See docs/REVERSE_ENGINEERING.md.",
+    "layoutVersion": 2,
     "enabled": true,
-    "globals": {
-      "fightGame": { "pattern": "", "ripOffset": 3, "instrSize": 7 },
-      "camera": { "pattern": "", "ripOffset": 3, "instrSize": 7 },
-      "names": { "pattern": "", "ripOffset": 3, "instrSize": 7 }
+    "constants": {
+      "playerInfoArray": { "_from": "FGGameInfo::GetInfo: mov rax,[rcx+rax*8+disp32]", "pattern": "83 FA 03 77 0C 48 63 C2 48 8B 84 C1 ? ? ? ? C3", "offset": 12, "size": 4 },
+      "handleLimit": { "_from": "PlayerInfo -> object handle check (GetObj)", "pattern": "40 53 48 83 EC 20 8B 41 28 3D ? ? ? ? 73 40 8B D0 4C 8D 05 ? ? ? ? 8B 41 2C 41 39 04 90 75 2E 48 8B 59 20", "offset": 10, "size": 4 },
+      "meshBoneNameObject": { "_from": "USkeletalMeshComponent::GetBoneName: mov rcx,[rcx+disp32] (1st)", "pattern": "40 53 48 83 EC 20 48 8B 89 ? ? ? ? 48 8B DA 48 8B 89 ? ? ? ? E8 ? ? ? ? 48 8B C3 48 83 C4 20 5B C3", "offset": 9, "size": 4 },
+      "meshBoneNameObject2": { "_from": "USkeletalMeshComponent::GetBoneName: mov rcx,[rcx+disp32] (2nd)", "pattern": "40 53 48 83 EC 20 48 8B 89 ? ? ? ? 48 8B DA 48 8B 89 ? ? ? ? E8 ? ? ? ? 48 8B C3 48 83 C4 20 5B C3", "offset": 19, "size": 4 }
     },
-    "players": [
-      { "base": "global:fightGame", "path": [], "field": "0x0", "type": "ptr" },
-      { "base": "global:fightGame", "path": [], "field": "0x0", "type": "ptr" }
+    "globals": {
+      "gameInfo": { "_from": "FGGameInfo pointer", "pattern": "48 8B 15 ? ? ? ? 45 33 C9 48 81 C2 ? ? ? ? B9 07 00 FF 00 45 8D 41 04 E8 ? ? ? ? 33 C0", "ripOffset": 3, "instrSize": 7 },
+      "handleTable": { "_from": "GetObj: lea r8,[rip+table]", "pattern": "40 53 48 83 EC 20 8B 41 28 3D ? ? ? ? 73 40 8B D0 4C 8D 05 ? ? ? ? 8B 41 2C 41 39 04 90 75 2E 48 8B 59 20", "ripOffset": 21, "instrSize": 25 },
+      "names": { "_from": "GNames TArray<FNameEntry*>", "pattern": "48 8B 05 ? ? ? ? 48 8B 0C C8 48 83 C1 10 E8 ? ? ? ? 0F 28 F0 48 8D 4C 24 ? E8 ? ? ? ? 90", "ripOffset": 3, "instrSize": 7 },
+      "camera": { "_from": "MKCamera::SetRotation - hooked to capture the camera object (rcx) and to run hideCall on the game thread", "hook": { "pattern": "40 53 48 83 EC 20 F2 0F 10 02 48 8B D9 F2 0F 11 81 04 01 00 00 8B 42 08 BA", "stolenBytes": 6 } }
+    },
+    "playerInfo": [
+      { "base": "global:gameInfo", "path": ["0x0"], "field": "const:playerInfoArray", "type": "ptr" },
+      { "base": "global:gameInfo", "path": ["0x0"], "field": "const:playerInfoArray+8", "type": "ptr" }
     ],
-    "meshComponent": { "path": [], "field": "0x0", "type": "ptr" },
-    "characterName": { "path": [], "field": "0x0", "type": "fname" },
+    "players": [
+      { "base": "playerinfo", "field": "0x20", "type": "ptr", "handle": { "index": "0x28", "serial": "0x2C", "table": "handleTable", "limit": "const:handleLimit" } },
+      { "base": "playerinfo", "field": "0x20", "type": "ptr", "handle": { "index": "0x28", "serial": "0x2C", "table": "handleTable", "limit": "const:handleLimit" } }
+    ],
+    "meshComponent": { "_from": "MKCharacter::GetSkeleton", "field": "0x328", "type": "ptr" },
+    "characterName": { "_from": "GetCharacterName: *(char**)(PlayerInfo+0xC0)", "base": "playerinfo", "path": ["0xC0"], "field": "0x0", "type": "ascii", "maxLen": 16 },
     "mesh": {
-      "spaceBases": "0x0",
-      "boneFormat": "atom32",
-      "componentToWorld": "0x0",
+      "_bones": "USkeletalMeshComponent FSkeletonPose at +0x720: 16 bytes, then TArray<FBoneAtom> (44 bytes: FQuat, FVector, JointRadius, FVector scale)",
+      "bones": "0x730",
+      "boneFormat": "atom44",
+      "boneSpace": "auto",
+      "componentToWorld": "auto",
       "componentToWorldFormat": "matrix",
-      "skeletalMesh": { "path": [], "field": "0x0" },
-      "hideWrites": []
+      "skeletalMesh": { "path": [], "field": "const:meshBoneNameObject" },
+      "hideWrites": [],
+      "hideCall": { "_from": "MKCharacter::SetScale(FVector*) - shrinks the original character. Experimental: set enabled to false if it misbehaves", "enabled": true, "pattern": "48 8B 49 20 48 85 C9 74 09 48 85 D2 0F 85 ? ? ? ? C3", "scale": 0.01 }
     },
     "refSkeleton": {
-      "field": "0x0",
-      "stride": 0,
-      "name": "0x0",
-      "rotation": "0x0",
-      "position": "0x0",
-      "parent": "0x0",
-      "conjugateNonRoot": false
+      "auto": true,
+      "searchObjects": [
+        { "path": ["const:meshBoneNameObject"], "field": "const:meshBoneNameObject2", "type": "ptr" }
+      ],
+      "scanBytes": "0x1000",
+      "conjugateNonRoot": "auto"
     },
     "names": {
       "array": { "base": "global:names", "path": [], "field": "0x0", "type": "raw" },
       "entryStringOffset": "0x10",
-      "encoding": "auto"
+      "encoding": "ascii"
     },
     "inMatch": null,
     "roundsLost": [null, null],
     "speaking": [null, null],
     "camera": {
+      "_from": "MKCamera: position +0xF8 and rotation +0x104 (SetPosition/SetRotation), FOV +0x59C (I2Hook camera FOV)",
       "object": { "base": "global:camera", "path": [], "field": "0x0" },
-      "location": "0x0",
-      "rotation": "0x0",
+      "location": "0xF8",
+      "rotation": "0x104",
       "rotationType": "rotator_int",
-      "fov": "0x0"
+      "fov": "0x59C"
     }
   }
 }

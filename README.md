@@ -22,15 +22,25 @@ Replace the character you play in **Injustice 2 (Steam)** with a **VRoid / VRM a
 > - the in-game editor
 > - the installer
 >
-> To show the avatar **in a fight**, the mod has to read the game's memory: the player characters, their bone transforms, the camera and the round state. Injustice 2 is closed source. Those addresses have **not yet been reverse-engineered or verified** against the current Steam build. They live in the `game` section of `config.json`, so they can be filled in without recompiling.
+> To show the avatar **in a fight**, the mod has to read the game's memory: the player characters, their bone transforms, the camera and the round state.
 >
-> **Until that is done:**
+> The mod now ships a memory layout for the Steam build. It comes from the public [I2Hook](https://github.com/ermaccer/I2Hook) source by ermaccer:
 >
-> - the installer, the F8 editor and the live **preview window** all work;
-> - you can pick avatars, edit materials, define clothing, and test lip sync and clothing loss in the preview;
-> - the in-fight replacement stays inactive. The Game tab shows exactly which lookups are missing.
+> - the players and the character name
+> - the skeletal mesh and its 44-byte bone atoms
+> - the FName table
+> - the camera
 >
-> See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for what is needed. None of the Windows code has been run on a real Windows PC or with the game yet: it is cross-compiled and type-checked only.
+> Runtime probes find the rest: the reference skeleton, bone space, rotation convention and world transform. **This has not been tested in the game yet.** Not known yet:
+>
+> - **Rounds lost:** losing a round doesn't remove clothing yet. The editor's **Lose clothing** button works.
+> - **Who is speaking:** lip sync reacts to any voice.
+>
+> Hiding the original character uses the game's own scale function and is **experimental**.
+>
+> The F8 **Game** tab shows what resolved. The installer, editor and preview window work regardless.
+>
+> See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for details and how to correct values without recompiling. None of the Windows code has been run on a real Windows PC or with the game yet: it is cross-compiled and type-checked only.
 
 ## Install (one click)
 
@@ -67,6 +77,7 @@ Files live in `<Injustice 2>\Binaries\Retail\Injustice2Vroid\`:
 dinput8.dll (proxy) ──► hooks IDXGISwapChain::Present / ResizeBuffers, ID3D11DeviceContext::ClearDepthStencilView (vtable patch)
    every frame:
    GameAdapter   reads P1/P2 skeleton + pose + transform, camera, rounds  (config-driven, see docs)
+   LayoutProbe   finds the reference skeleton, bind pose, bone space, world matrix at runtime
    Retargeter    uniform height fit, facing, A/T-pose alignment, rotation-only transfer, hips motion, 2-bone foot IK
    Constraints   VRMC_node_constraint (aim / roll / rotation)
    SpringBones   VRM hair / skirt physics in world space
@@ -94,10 +105,10 @@ cmake --build build-win -j   # -> build-win/bin/Injustice2Vroid-Setup.exe
 Optional: `I2V_SAMPLE_VRMS="a.vrm;b.vrm" ./build/bin/i2v_tests` also fits real avatars. `./build/bin/pose_render avatar.vrm out.ppm` renders an avatar in three poses for a visual check.
 
 ## Known limitations
-- The game memory layout is unconfigured (see above).
+- The game memory layout is untested; round loss and speaker detection are not mapped yet (see above).
 - The avatar is drawn at the end of the frame, so it can cover HUD elements near the characters.
 - Lighting is a configurable key light, not the stage's lights. There are no cast shadows.
 - Lip sync listens to everything the PC plays. If the game doesn't expose who is speaking, any voice moves the replaced character's mouth.
 - Mouse/keyboard input reaches the editor, but the game may still react to some keys while it's open.
 
-Third-party: [Dear ImGui](third_party/imgui) (MIT).
+Third-party: [Dear ImGui](third_party/imgui) (MIT). Game memory patterns/offsets: from [I2Hook](https://github.com/ermaccer/I2Hook) by ermaccer.

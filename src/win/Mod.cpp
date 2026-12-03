@@ -78,6 +78,14 @@ void Mod::ensureDefaults() {
     Json def = Json::parse(kDefaultConfig);
     for (auto& kv : def.members())
         if (!config_.has(kv.first)) config_.set(kv.first, kv.second);
+    // A newer built-in memory layout replaces an older "game" section (e.g. the old placeholders).
+    // To keep a hand-edited layout, set its "layoutVersion" at least as high as the built-in one.
+    int have = config_["game"]["layoutVersion"].i(0), want = def["game"]["layoutVersion"].i(0);
+    if (have < want) {
+        config_.set("game", def["game"]);
+        logf("config: game memory layout updated to version %d", want);
+        saveConfig();
+    }
 }
 
 void Mod::saveConfig() {

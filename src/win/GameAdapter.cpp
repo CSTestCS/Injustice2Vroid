@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -34,10 +35,95 @@ bool rdBytes(uintptr_t addr, void* out, size_t n) {
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), out, n, &got) && got == n;
 }
 
+const MemReader kReader = [](uint64_t a, void* out, size_t n) { return rdBytes(uintptr_t(a), out, n); };
+
 std::string hex(uintptr_t v) {
     char b[32];
     snprintf(b, sizeof b, "0x%llX", (unsigned long long)v);
     return b;
+}
+
+// ---------------------------------------------------------------- code hooks
+// A tiny detour used to learn object pointers that are not reachable from any
+// global (the fight camera) and to run work on the game thread. The hooked
+// function's first `stolen` bytes must be position-independent whole
+// instructions; they are copied into the stub, which first calls
+// hookCallback(rcx, slot) with the argument registers preserved.
+struct CodeHook {
+    uintptr_t target = 0;
+    uint8_t* stub = nullptr;
+    uintptr_t* slot = nullptr;  // receives the hooked function's `this` (rcx)
+};
+std::vector<CodeHook> g_hooks;
+std::atomic<GameAdapter*> g_adapter{nullptr};
+
+void hookCallback(void* self, uintptr_t* slot) {
+    *slot = uintptr_t(self);
+    if (GameAdapter* a = g_adapter.load()) a->gameThreadTick();
+}
+
+uint8_t* allocNear(uintptr_t target, size_t size) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t gran = si.dwAllocationGranularity;
+    uintptr_t lo = target > 0x7FF00000 ? target - 0x7FF00000 : gran;
+    uintptr_t hi = target + 0x7FF00000;
+    for (uintptr_t a = (lo + gran - 1) / gran * gran; a < hi;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof mbi)) break;
+        if (mbi.State == MEM_FREE) {
+            void* p = VirtualAlloc(reinterpret_cast<LPVOID>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            if (p) return static_cast<uint8_t*>(p);
+        }
+        uintptr_t next = uintptr_t(mbi.BaseAddress) + mbi.RegionSize;
+        a = std::max(a + gran, (next + gran - 1) / gran * gran);
+    }
+    return nullptr;
+}
+
+uintptr_t* installHook(uintptr_t target, int stolen, std::string& err) {
+    for (auto& h : g_hooks)
+        if (h.target == target) return h.slot;  // already installed (config reload)
+    if (stolen < 5 || stolen > 32) { err = "stolenBytes must be 5..32"; return nullptr; }
+    uint8_t* stub = allocNear(target, 4096);
+    if (!stub) { err = "no memory near the target"; return nullptr; }
+    uint8_t* p = stub;
+    auto emit = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *p++ = x; };
+    auto emit64 = [&](uint64_t v) { std::memcpy(p, &v, 8); p += 8; };
+    uintptr_t* slot = reinterpret_cast<uintptr_t*>(stub + 2048);
+    *slot = 0;
+    emit({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});   // push rcx, rdx, r8, r9
+    emit({0x48, 0x83, 0xEC, 0x28});               // sub rsp, 28h (shadow space, 16-byte alignment)
+    emit({0x48, 0xBA}); emit64(uint64_t(uintptr_t(slot)));                 // mov rdx, slot
+    emit({0x48, 0xB8}); emit64(uint64_t(reinterpret_cast<uintptr_t>(&hookCallback)));  // mov rax, callback
+    emit({0xFF, 0xD0});                           // call rax
+    emit({0x48, 0x83, 0xC4, 0x28});               // add rsp, 28h
+    emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});   // pop r9, r8, rdx, rcx
+    std::memcpy(p, reinterpret_cast<const void*>(target), size_t(stolen));  // original instructions
+    p += stolen;
+    emit({0xFF, 0x25, 0, 0, 0, 0}); emit64(uint64_t(target + uintptr_t(stolen)));  // jmp back
+    FlushInstructionCache(GetCurrentProcess(), stub, size_t(p - stub));
+
+    int64_t rel = int64_t(uintptr_t(stub)) - int64_t(target + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) { err = "stub out of range"; return nullptr; }
+    uint8_t jmp[5] = {0xE9};
+    int32_t rel32 = int32_t(rel);
+    std::memcpy(jmp + 1, &rel32, 4);
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(target), 8, PAGE_EXECUTE_READWRITE, &old)) { err = "VirtualProtect failed"; return nullptr; }
+    if (target % 8 == 0) {
+        // Single atomic 8-byte store so no thread ever sees a half-written jump.
+        uint64_t q;
+        std::memcpy(&q, reinterpret_cast<const void*>(target), 8);
+        std::memcpy(&q, jmp, 5);
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), LONG64(q));
+    } else {
+        std::memcpy(reinterpret_cast<void*>(target), jmp, 5);
+    }
+    VirtualProtect(reinterpret_cast<LPVOID>(target), 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(target), 5);
+    g_hooks.push_back({target, stub, slot});
+    return slot;
 }
 
 }  // namespace
@@ -90,25 +176,61 @@ uintptr_t findPattern(uintptr_t start, size_t size, const std::vector<int>& p) {
     return 0;
 }
 
-GameAdapter::Value GameAdapter::parseValue(const Json& j) {
+GameAdapter::~GameAdapter() {
+    GameAdapter* self = this;
+    g_adapter.compare_exchange_strong(self, nullptr);
+}
+
+int64_t GameAdapter::off(const Json& j, int64_t def) const {
+    if (j.isString() && j.str().rfind("const:", 0) == 0) {
+        std::string s = j.str().substr(6);
+        int64_t add = 0;
+        size_t op = s.find_first_of("+-");
+        if (op != std::string::npos) {
+            add = int64_t(std::strtoull(s.c_str() + op + 1, nullptr, 0));
+            if (s[op] == '-') add = -add;
+            s = s.substr(0, op);
+        }
+        auto it = constants_.find(s);
+        return it == constants_.end() ? def : it->second + add;
+    }
+    return toInt(j, def);
+}
+
+GameAdapter::Value GameAdapter::parseValue(const Json& j) const {
     Value v;
     if (!j.isObject()) return v;
     v.present = true;
     v.base = j["base"].str("player");
-    for (auto& o : j["path"].items()) v.path.push_back(toInt(o));
-    v.field = toInt(j["field"]);
+    for (auto& o : j["path"].items()) v.path.push_back(off(o));
+    v.field = off(j["field"]);
     v.type = j["type"].str("i32");
     v.maxLen = j["maxLen"].i(64);
     v.bit = j["bit"].i(-1);
     if (j.has("subtractFrom")) { v.hasSubtract = true; v.subtractFrom = j["subtractFrom"].num(); }
+    const Json& h = j["handle"];
+    if (h.isObject()) {
+        v.handle.present = true;
+        v.handle.index = off(h["index"]);
+        v.handle.serial = off(h["serial"]);
+        v.handle.limit = off(h["limit"]);
+        v.handle.table = h["table"].str();
+    }
     return v;
 }
 
 void GameAdapter::configure(const Json& g) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    g_adapter = this;
     cfg_ = g;
     configured_ = false;
     diag_.clear();
     globals_.clear();
+    constants_.clear();
+    hideWrites_.clear();
+    refSearch_.clear();
+    for (auto& p : probe_) p = Probe();
+    for (auto& p : players_) p = PlayerState();
     HMODULE exe = GetModuleHandleW(nullptr);
     moduleBase_ = uintptr_t(exe);
     auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe);
@@ -117,15 +239,50 @@ void GameAdapter::configure(const Json& g) {
 
     if (!g["enabled"].b(true)) { diag_.push_back("game adapter disabled in config.json"); return; }
 
+    // Several entries share a pattern, and config reloads rescan: cache results (code does not move).
+    static std::map<std::string, uintptr_t> patternCache;
+    auto scan = [&](const std::string& pat, std::string& err) -> uintptr_t {
+        std::vector<int> bytes;
+        if (!parsePattern(pat, bytes)) { err = "bad pattern"; return 0; }
+        auto it = patternCache.find(pat);
+        uintptr_t m = it != patternCache.end() ? it->second : findPattern(moduleBase_, moduleSize_, bytes);
+        patternCache[pat] = m;
+        if (!m) err = "pattern not found (game updated?)";
+        return m;
+    };
+
+    // Constants: displacements read out of game code (survive patches that move fields).
+    for (auto& kv : g["constants"].members()) {
+        const Json& d = kv.second;
+        std::string err;
+        std::string text;
+        if (d.isNumber() || d.isString()) {
+            constants_[kv.first] = toInt(d);
+            text = hex(uintptr_t(constants_[kv.first]));
+        } else if (uintptr_t m = scan(d["pattern"].str(), err)) {
+            uint8_t b[4] = {};
+            int size = int(toInt(d["size"], 4));
+            rdBytes(m + uintptr_t(toInt(d["offset"])), b, size_t(size));
+            constants_[kv.first] = readDisplacement(b, size) + toInt(d["adjust"]);
+            text = hex(uintptr_t(constants_[kv.first]));
+        } else {
+            text = err;
+        }
+        diag_.push_back("constant '" + kv.first + "': " + text);
+        logf("game: constant %s -> %s", kv.first.c_str(), text.c_str());
+    }
+
     for (auto& kv : g["globals"].members()) {
         Global gl;
         const Json& d = kv.second;
-        std::string pat = d["pattern"].str();
-        if (!pat.empty()) {
-            std::vector<int> bytes;
-            if (!parsePattern(pat, bytes)) {
-                gl.error = "bad pattern";
-            } else if (uintptr_t m = findPattern(moduleBase_, moduleSize_, bytes)) {
+        if (d["hook"].isObject()) {
+            const Json& h = d["hook"];
+            if (uintptr_t m = scan(h["pattern"].str(), gl.error)) {
+                uintptr_t fn = m + uintptr_t(toInt(h["offset"]));
+                if (uintptr_t* slot = installHook(fn, int(toInt(h["stolenBytes"], 0)), gl.error)) gl.addr = uintptr_t(slot);
+            }
+        } else if (!d["pattern"].str().empty()) {
+            if (uintptr_t m = scan(d["pattern"].str(), gl.error)) {
                 int64_t relAt = toInt(d["ripOffset"], -1);
                 if (relAt >= 0) {
                     int32_t rel = 0;
@@ -135,8 +292,6 @@ void GameAdapter::configure(const Json& g) {
                     gl.addr = m;
                 }
                 gl.addr += uintptr_t(toInt(d["adjust"]));
-            } else {
-                gl.error = "pattern not found (game updated?)";
             }
         } else if (d.has("moduleOffset") && toInt(d["moduleOffset"]) != 0) {
             gl.addr = moduleBase_ + uintptr_t(toInt(d["moduleOffset"]));
@@ -148,36 +303,67 @@ void GameAdapter::configure(const Json& g) {
         logf("game: global %s -> %s", kv.first.c_str(), gl.addr ? hex(gl.addr).c_str() : gl.error.c_str());
     }
 
+    const Json& pi = g["playerInfo"];
+    for (int s = 0; s < 2; ++s) playerInfo_[s] = parseValue(pi[size_t(s)]);
     const Json& pl = g["players"];
     for (int s = 0; s < 2; ++s) player_[s] = parseValue(pl[size_t(s)]);
     mesh_ = parseValue(g["meshComponent"]);
     charName_ = parseValue(g["characterName"]);
     const Json& m = g["mesh"];
-    spaceBasesField_ = toInt(m["spaceBases"]);
+    spaceBasesField_ = off(m.has("bones") ? m["bones"] : m["spaceBases"]);
     boneFormat_ = m["boneFormat"].str("atom32");
-    c2wField_ = toInt(m["componentToWorld"]);
+    atomStride_ = boneFormat_ == "atom44" ? 44 : boneFormat_ == "matrix64" ? 64 : 32;
+    if (m.has("boneStride")) atomStride_ = int(off(m["boneStride"], atomStride_));
+    boneSpace_ = m["boneSpace"].str("component");
+    c2wAuto_ = m["componentToWorld"].str() == "auto";
+    c2wField_ = c2wAuto_ ? 0 : off(m["componentToWorld"]);
+    c2wScan_ = int(off(m["componentToWorldScan"], 0x800));
     c2wFormat_ = m["componentToWorldFormat"].str("matrix");
     skeletalMesh_ = parseValue(m["skeletalMesh"]);
     skeletalMesh_.base = "mesh";
     for (auto& w : m["hideWrites"].items()) {
         HideWrite hw;
-        hw.field = toInt(w["field"]);
+        hw.field = off(w["field"]);
         hw.type = w["type"].str("u32");
         hw.orMask = uint32_t(toInt(w["or"], 0));
         hw.andMask = uint32_t(toInt(w["and"], 0xFFFFFFFF));
         hideWrites_.push_back(hw);
     }
+    hideFn_ = 0;
+    hideCallConfigured_ = false;
+    const Json& hc = m["hideCall"];
+    if (hc.isObject() && hc["enabled"].b(true) && !hc["pattern"].str().empty()) {
+        hideCallConfigured_ = true;
+        std::string err;
+        hideFn_ = scan(hc["pattern"].str(), err);
+        hideScale_ = float(hc["scale"].num(0.01));
+        bool hooked = false;
+        for (auto& kv : globals_) hooked |= kv.second.addr && g["globals"][kv.first]["hook"].isObject();
+        if (!hooked) { hideFn_ = 0; err = "needs a hook global (runs on the game thread)"; }
+        diag_.push_back("hide call: " + (hideFn_ ? hex(hideFn_) : err));
+    }
+
     const Json& r = g["refSkeleton"];
-    refSkelField_ = toInt(r["field"]);
-    boneStride_ = int(toInt(r["stride"], 0));
-    boneNameOff_ = int(toInt(r["name"], 0));
-    boneRotOff_ = int(toInt(r["rotation"], 0));
-    bonePosOff_ = int(toInt(r["position"], 0));
-    boneParentOff_ = int(toInt(r["parent"], 0));
-    conjugateRef_ = r["conjugateNonRoot"].b(false);
+    refAuto_ = r["auto"].b(false);
+    refScan_ = int(off(r["scanBytes"], 0x800));
+    for (auto& o : r["searchObjects"].items()) {
+        Value v = parseValue(o);
+        v.base = "mesh";
+        refSearch_.push_back(v);
+    }
+    refSkelField_ = off(r["field"]);
+    manualLayout_ = RefSkeletonLayout();
+    manualLayout_.stride = int(off(r["stride"], 0));
+    manualLayout_.name = int(off(r["name"], 0));
+    manualLayout_.rotation = int(off(r["rotation"], 0));
+    manualLayout_.position = int(off(r["position"], 0));
+    manualLayout_.parent = int(off(r["parent"], 0));
+    const Json& cj = r["conjugateNonRoot"];
+    conjugateMode_ = cj.isString() ? cj.str() : (cj.b(false) ? "true" : "false");
     namesV_ = parseValue(g["names"]["array"]);
-    nameEntryStringOff_ = int(toInt(g["names"]["entryStringOffset"], 0x10));
+    nameEntryStringOff_ = int(off(g["names"]["entryStringOffset"], 0x10));
     nameEncoding_ = g["names"]["encoding"].str("auto");
+    nameCache_.clear();
     const Json& rl = g["roundsLost"];
     for (int s = 0; s < 2; ++s) roundsLost_[s] = parseValue(rl[size_t(s)]);
     const Json& sp = g["speaking"];
@@ -185,21 +371,37 @@ void GameAdapter::configure(const Json& g) {
     inMatchV_ = parseValue(g["inMatch"]);
     const Json& cam = g["camera"];
     camera_v_ = parseValue(cam["object"]);
-    camLocField_ = toInt(cam["location"]);
-    camRotField_ = toInt(cam["rotation"]);
-    camFovField_ = toInt(cam["fov"]);
+    camLocField_ = off(cam["location"]);
+    camRotField_ = off(cam["rotation"]);
+    camFovField_ = off(cam["fov"]);
     camRotType_ = cam["rotationType"].str("rotator_int");
 
-    configured_ = player_[0].present && mesh_.present && spaceBasesField_ != 0 && boneStride_ > 0;
+    bool skeletonSource = refAuto_ || manualLayout_.stride > 0;
+    configured_ = player_[0].present && mesh_.present && spaceBasesField_ != 0 && skeletonSource;
     if (!configured_)
         diag_.push_back("game memory layout is not configured - avatar can only be shown in the preview window "
                         "(see docs/REVERSE_ENGINEERING.md)");
+}
+
+bool GameAdapter::checkHandle(const HandleCheck& h, uintptr_t object) const {
+    if (!h.present) return true;
+    auto it = globals_.find(h.table);
+    if (it == globals_.end() || !it->second.addr) return true;  // cannot check: trust the pointer
+    uint32_t index = 0, serial = 0, entry = 0;
+    if (!rd(object + uintptr_t(h.index), index) || !rd(object + uintptr_t(h.serial), serial)) return false;
+    if (h.limit > 0 && index >= uint64_t(h.limit)) return false;
+    if (!rd(it->second.addr + uintptr_t(index) * 4, entry)) return false;
+    return entry == serial;
 }
 
 uintptr_t GameAdapter::resolveBase(const Value& v, int slot) const {
     if (v.base.rfind("global:", 0) == 0) {
         auto it = globals_.find(v.base.substr(7));
         return it == globals_.end() ? 0 : it->second.addr;
+    }
+    if (v.base == "playerinfo") {
+        const Value& p = playerInfo_[slot & 1];
+        return p.present ? resolveAddress(p, slot) : 0;
     }
     if (v.base == "player") {
         // Character object pointer for this slot.
@@ -218,11 +420,12 @@ uintptr_t GameAdapter::resolveBase(const Value& v, int slot) const {
 uintptr_t GameAdapter::resolveAddress(const Value& v, int slot) const {
     uintptr_t p = resolveBase(v, slot);
     if (!p) return 0;
-    for (int64_t off : v.path) {
+    for (int64_t o : v.path) {
         uintptr_t next = 0;
-        if (!rd(p + uintptr_t(off), next) || !next) return 0;
+        if (!rd(p + uintptr_t(o), next) || !next) return 0;
         p = next;
     }
+    if (!checkHandle(v.handle, p)) return 0;
     uintptr_t addr = p + uintptr_t(v.field);
     if (v.type == "ptr") {
         uintptr_t obj = 0;
@@ -252,7 +455,7 @@ std::string GameAdapter::fname(int32_t index, int32_t number) const {
     if (it != nameCache_.end()) {
         base = it->second;
     } else {
-        base = "#" + std::to_string(index);
+        base.clear();
         uintptr_t arr = resolveAddress(namesV_, 0);
         uintptr_t data = 0;
         int32_t count = 0;
@@ -274,10 +477,14 @@ std::string GameAdapter::fname(int32_t index, int32_t number) const {
                     rdBytes(entry + uintptr_t(nameEntryStringOff_), buf, sizeof buf - 1);
                     base = buf;
                 }
+                // Reject garbage: names are printable identifiers.
+                for (char c : base)
+                    if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7E) { base.clear(); break; }
             }
         }
         nameCache_[index] = base;
     }
+    if (base.empty()) return std::string();
     return number > 0 ? base + "_" + std::to_string(number - 1) : base;
 }
 
@@ -293,7 +500,7 @@ bool GameAdapter::readValueString(const Value& v, int slot, std::string& out) co
         int32_t idx = 0, num = 0;
         if (!rd(a, idx) || !rd(a + 4, num)) return false;
         out = fname(idx, num);
-        return true;
+        return !out.empty();
     }
     if (t == "ascii") {
         std::string s(size_t(v.maxLen), '\0');
@@ -310,82 +517,138 @@ bool GameAdapter::readValueString(const Value& v, int slot, std::string& out) co
     return false;
 }
 
-bool GameAdapter::readSkeleton(uintptr_t mesh, GameSkeleton& out, std::string& err) const {
-    // skeletalMesh_ is relative to the mesh component being read.
-    uintptr_t skel = 0;
-    {
-        uintptr_t p = mesh;
-        for (int64_t off : skeletalMesh_.path) {
-            uintptr_t n = 0;
-            if (!rd(p + uintptr_t(off), n) || !n) { err = "skeletalMesh path unreadable"; return false; }
-            p = n;
+uintptr_t GameAdapter::skeletalMeshOf(uintptr_t mesh) const {
+    if (!skeletalMesh_.present) return 0;
+    uintptr_t p = mesh;
+    for (int64_t o : skeletalMesh_.path) {
+        uintptr_t n = 0;
+        if (!rd(p + uintptr_t(o), n) || !n) return 0;
+        p = n;
+    }
+    uintptr_t skm = 0;
+    rd(p + uintptr_t(skeletalMesh_.field), skm);
+    return skm;
+}
+
+bool GameAdapter::loadSkeleton(int slot, uintptr_t mesh, size_t atomCount, std::string& err) {
+    Probe& pr = probe_[slot];
+    pr = Probe();
+    NameResolver names = [this](int32_t i, int32_t n) { return fname(i, n); };
+    GameSkeleton sk;
+    if (refAuto_) {
+        std::vector<uint64_t> objs;
+        for (const Value& v : refSearch_) objs.push_back(resolveAddress(v, slot));
+        if (uintptr_t skm = skeletalMeshOf(mesh)) objs.push_back(skm);
+        objs.push_back(mesh);
+        std::string log;
+        if (!probeRefSkeleton(kReader, objs, refScan_, int(atomCount), names, pr.layout, log)) {
+            err = "reference skeleton not found (" + std::to_string(atomCount) + " bones; check names/refSkeleton)";
+            return false;
         }
-        if (!rd(p + uintptr_t(skeletalMesh_.field), skel) || !skel) { err = "no SkeletalMesh pointer"; return false; }
+        for (size_t i = 0; i < objs.size(); ++i)
+            if (objs[i] == pr.layout.object) pr.searchIndex = int(i);
+        logf("game: P%d %s (object #%d %s)", slot + 1, log.c_str(), pr.searchIndex, hex(uintptr_t(pr.layout.object)).c_str());
+    } else {
+        pr.layout = manualLayout_;
+        pr.layout.ok = true;
+        pr.layout.object = skeletalMeshOf(mesh);
+        pr.layout.arrayField = refSkelField_;
+        if (!pr.layout.object) { err = "no SkeletalMesh pointer"; return false; }
     }
-    uintptr_t data = 0;
-    int32_t count = 0;
-    if (!rd(skel + uintptr_t(refSkelField_), data) || !rd(skel + uintptr_t(refSkelField_) + 8, count) || !data || count <= 0 ||
-        count > 1024) {
-        err = "RefSkeleton array unreadable (count " + std::to_string(count) + ")";
-        return false;
+    pr.layout.conjugateNonRoot = false;
+    if (!readRefSkeleton(kReader, pr.layout, names, sk, pr.restLocal, err)) return false;
+    if (conjugateMode_ == "auto") {
+        // Prefer the engine's own bind matrices; fall back to "head above feet", then to the UE3 default.
+        std::vector<uint64_t> objs{pr.layout.object};
+        if (uintptr_t skm = skeletalMeshOf(mesh)) objs.push_back(skm);
+        for (const Value& v : refSearch_) objs.push_back(resolveAddress(v, slot));
+        std::vector<Xform> bind;
+        std::string log;
+        bool decided = probeBindPose(kReader, objs, refScan_, int(sk.names.size()), bind, log) &&
+                       conjugateFromBindPose(sk.parents, pr.restLocal, bind, pr.refConj);
+        if (!decided) pr.refConj = detectConjugateNonRoot(sk.parents, pr.restLocal, sk.names, Vec3{0, 0, 1});
+        logf("game: P%d %s; RefSkeleton rotations %s (%s)", slot + 1, log.c_str(), pr.refConj ? "conjugated" : "as stored",
+             decided ? "from bind pose" : "heuristic");
+    } else {
+        pr.refConj = conjugateMode_ == "true";
     }
-    std::vector<uint8_t> raw(size_t(count) * size_t(boneStride_));
-    if (!rdBytes(data, raw.data(), raw.size())) { err = "RefSkeleton data unreadable"; return false; }
-    out = GameSkeleton();
-    std::vector<Xform> local(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-        const uint8_t* b = raw.data() + size_t(i) * size_t(boneStride_);
-        int32_t ni, nn, parent;
-        float q[4], t[3];
-        std::memcpy(&ni, b + boneNameOff_, 4);
-        std::memcpy(&nn, b + boneNameOff_ + 4, 4);
-        std::memcpy(q, b + boneRotOff_, 16);
-        std::memcpy(t, b + bonePosOff_, 12);
-        std::memcpy(&parent, b + boneParentOff_, 4);
-        out.names.push_back(fname(ni, nn));
-        out.parents.push_back(i == 0 || parent < 0 || parent >= i ? -1 : parent);
-        Quat r = Quat{q[0], q[1], q[2], q[3]}.normalized();
-        if (conjugateRef_ && i > 0) r = r.conjugate();
-        local[size_t(i)] = Xform(r, {t[0], t[1], t[2]});
-    }
-    out.restGlobal.resize(size_t(count));
-    for (int i = 0; i < count; ++i) {
-        int p = out.parents[size_t(i)];
-        out.restGlobal[size_t(i)] = p >= 0 ? out.restGlobal[size_t(p)] * local[size_t(i)] : local[size_t(i)];
-    }
+    buildRestGlobals(sk.parents, pr.restLocal, pr.refConj, sk.restGlobal);
+    for (size_t i = 0; i < sk.names.size(); ++i)
+        if (sk.names[i].empty()) sk.names[i] = "bone" + std::to_string(i);
+    players_[slot].skeleton = sk;
     return true;
 }
 
-bool GameAdapter::readPose(uintptr_t mesh, size_t boneCount, std::vector<Xform>& out) const {
+bool GameAdapter::readAtoms(uintptr_t mesh, std::vector<Xform>& out) const {
     uintptr_t data = 0;
     int32_t count = 0;
     if (!rd(mesh + uintptr_t(spaceBasesField_), data) || !rd(mesh + uintptr_t(spaceBasesField_) + 8, count) || !data) return false;
-    if (count <= 0 || size_t(count) < boneCount) return false;
-    out.resize(boneCount);
-    if (boneFormat_ == "matrix64") {
-        std::vector<float> m(boneCount * 16);
-        if (!rdBytes(data, m.data(), m.size() * 4)) return false;
-        for (size_t i = 0; i < boneCount; ++i) {
+    if (count <= 0 || count > 1024) return false;
+    size_t n = size_t(count);
+    std::vector<uint8_t> raw(n * size_t(atomStride_));
+    if (!rdBytes(data, raw.data(), raw.size())) return false;
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* b = raw.data() + i * size_t(atomStride_);
+        float f[16];
+        if (boneFormat_ == "matrix64") {
+            std::memcpy(f, b, 64);
             Mat4 M;  // Unreal FMatrix is row-vector: transpose into column convention
             for (int r = 0; r < 4; ++r)
-                for (int c = 0; c < 4; ++c) M.m[c][r] = m[i * 16 + size_t(r) * 4 + size_t(c)];
+                for (int c = 0; c < 4; ++c) M.m[c][r] = f[r * 4 + c];
             out[i] = Xform(quatFromMatrix(M), M.translation());
-        }
-    } else {  // atom32: FQuat(16) + FVector(12) + scale(4)
-        std::vector<float> a(boneCount * 8);
-        if (!rdBytes(data, a.data(), a.size() * 4)) return false;
-        for (size_t i = 0; i < boneCount; ++i) {
-            const float* f = &a[i * 8];
+        } else {  // atom32 / atom44: FQuat(16) + FVector(12) + ...
+            std::memcpy(f, b, 28);
             out[i] = Xform(Quat{f[0], f[1], f[2], f[3]}.normalized(), {f[4], f[5], f[6]});
         }
     }
     return true;
 }
 
+bool GameAdapter::readComponentToWorld(int slot, uintptr_t mesh, Mat4& out) {
+    Probe& pr = probe_[slot];
+    int64_t field = c2wField_;
+    if (c2wAuto_) {
+        if (pr.c2wMesh != mesh) {
+            pr.c2wMesh = mesh;
+            pr.c2wField = -1;
+            int64_t f = 0;
+            if (probeLocalToWorld(kReader, mesh, c2wScan_, f)) {
+                pr.c2wField = f;
+                logf("game: P%d component-to-world matrix found at mesh +%s", slot + 1, hex(uintptr_t(f)).c_str());
+            }
+        }
+        if (pr.c2wField < 0) return false;
+        field = pr.c2wField;
+    }
+    Mat4 M;
+    if (c2wFormat_ == "matrix") {
+        float m[16];
+        if (!rdBytes(mesh + uintptr_t(field), m, sizeof m)) return false;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) M.m[c][r] = m[r * 4 + c];
+    } else {  // "transform": FQuat + FVector (+ scale)
+        float t[7];
+        if (!rdBytes(mesh + uintptr_t(field), t, sizeof t)) return false;
+        M = Mat4::trs({t[4], t[5], t[6]}, Quat{t[0], t[1], t[2], t[3]}.normalized(), {1, 1, 1});
+    }
+    // Remove scale: the avatar has its own size, and the mod may shrink the original character to hide it.
+    for (int c = 0; c < 3; ++c) {
+        float l = std::sqrt(M.m[0][c] * M.m[0][c] + M.m[1][c] * M.m[1][c] + M.m[2][c] * M.m[2][c]);
+        if (l < 1e-6f) return false;
+        for (int r = 0; r < 3; ++r) M.m[r][c] /= l;
+    }
+    out = M;
+    return true;
+}
+
 void GameAdapter::update() {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!configured_) return;
     std::vector<std::string> d;
+    for (auto& kv : constants_) d.push_back("constant '" + kv.first + "': " + hex(uintptr_t(kv.second)));
     for (auto& kv : globals_) d.push_back("global '" + kv.first + "': " + (kv.second.addr ? hex(kv.second.addr) : kv.second.error));
+    if (hideCallConfigured_) d.push_back("hide call: " + (hideFn_ ? hex(hideFn_) : std::string("unavailable")));
 
     double v;
     inMatchKnown_ = readValueNumber(inMatchV_, 0, v);
@@ -393,6 +656,7 @@ void GameAdapter::update() {
 
     for (int s = 0; s < 2; ++s) {
         PlayerState& ps = players_[s];
+        Probe& pr = probe_[s];
         uintptr_t obj = resolveAddress(player_[s], s);
         Value mv = mesh_;
         mv.base = "player";
@@ -406,53 +670,54 @@ void GameAdapter::update() {
         }
         std::string name;
         if (charName_.present && readValueString(charName_, s, name)) ps.character = name;
-        uintptr_t skm = 0;
-        {
-            uintptr_t p = mesh;
-            bool ok = true;
-            for (int64_t off : skeletalMesh_.path) {
-                uintptr_t n = 0;
-                if (!rd(p + uintptr_t(off), n) || !n) { ok = false; break; }
-                p = n;
-            }
-            if (ok) rd(p + uintptr_t(skeletalMesh_.field), skm);
-        }
-        uintptr_t key = skm ^ (mesh << 1);
-        if (key != ps.meshKey || ps.skeleton.names.empty()) {
-            std::string err;
-            GameSkeleton sk;
-            if (readSkeleton(mesh, sk, err)) {
-                ps.skeleton = sk;
-                ps.meshKey = key;
-                logf("game: P%d character '%s' skeleton with %zu bones", s + 1, ps.character.c_str(), sk.names.size());
-            } else {
-                ps.valid = false;
-                d.push_back(label + err);
-                continue;
-            }
-        }
-        if (!readPose(mesh, ps.skeleton.names.size(), ps.pose)) {
+        std::vector<Xform> atoms;
+        if (!readAtoms(mesh, atoms)) {
             ps.valid = false;
             d.push_back(label + "bone transforms unreadable");
             continue;
         }
-        if (c2wFormat_ == "matrix") {
-            float m[16];
-            if (rdBytes(mesh + uintptr_t(c2wField_), m, sizeof m))
-                for (int r = 0; r < 4; ++r)
-                    for (int c = 0; c < 4; ++c) ps.componentToWorld.m[c][r] = m[r * 4 + c];
-        } else {  // "transform": FQuat + FVector + scale
-            float t[8];
-            if (rdBytes(mesh + uintptr_t(c2wField_), t, sizeof t)) {
-                float sc = t[7] != 0 ? t[7] : 1.0f;
-                ps.componentToWorld = Mat4::trs({t[4], t[5], t[6]}, Quat{t[0], t[1], t[2], t[3]}.normalized(), {sc, sc, sc});
+        uintptr_t key = (mesh << 1) ^ skeletalMeshOf(mesh) ^ atoms.size();
+        if (key != ps.meshKey || ps.skeleton.names.empty()) {
+            std::string err;
+            if (loadSkeleton(s, mesh, atoms.size(), err)) {
+                ps.meshKey = key;
+                logf("game: P%d character '%s' skeleton with %zu bones", s + 1, ps.character.c_str(), ps.skeleton.names.size());
+            } else {
+                ps.valid = false;
+                ps.skeleton = GameSkeleton();
+                d.push_back(label + err);
+                continue;
             }
         }
+        size_t nb = ps.skeleton.names.size();
+        if (atoms.size() < nb) {
+            ps.valid = false;
+            d.push_back(label + "bone count mismatch");
+            continue;
+        }
+        atoms.resize(nb);
+        if (pr.space < 0) {
+            pr.space = boneSpace_ == "local" ? 1 : boneSpace_ == "component" ? 0 : (atomsLookLocal(atoms, pr.restLocal, ps.skeleton) ? 1 : 0);
+            pr.atomConj = pr.refConj != atomsConjugatedVsRef(atoms, pr.restLocal);
+            logf("game: P%d bone atoms are %s space%s", s + 1, pr.space ? "local" : "component",
+                 pr.space && pr.atomConj ? " (conjugated rotations)" : "");
+        }
+        if (pr.space == 1) localToComponent(ps.skeleton.parents, pr.atomConj, atoms);
+        // The mod may have shrunk the original character to hide it: undo that in the pose we read.
+        float ratio = poseScaleRatio(atoms, ps.skeleton);
+        if (ratio > 1e-4f && ratio < 0.5f) scalePose(atoms, 1.0f / ratio);
+        ps.pose = atoms;
+        bool c2wOk = readComponentToWorld(s, mesh, ps.componentToWorld);
+        if (!c2wOk) ps.componentToWorld = Mat4::identity();
         ps.roundsKnown = readValueNumber(roundsLost_[s], s, v);
         ps.roundsLost = ps.roundsKnown ? int(std::lround(v)) : 0;
         ps.speaking = readValueNumber(speaking_[s], s, v) ? (v != 0 ? 1 : 0) : -1;
         ps.valid = true;
-        d.push_back(label + "'" + ps.character + "' " + std::to_string(ps.skeleton.names.size()) + " bones" +
+        char info[160];
+        snprintf(info, sizeof info, "%s atoms, skeleton stride %d, %s", pr.space ? "local" : "component", pr.layout.stride,
+                 c2wOk ? "world transform ok" : "world transform NOT found (identity)");
+        ps.layoutInfo = info;
+        d.push_back(label + "'" + ps.character + "' " + std::to_string(nb) + " bones, " + info +
                     (ps.roundsKnown ? ", rounds lost " + std::to_string(ps.roundsLost) : ", rounds unknown") +
                     (ps.speaking < 0 ? "" : ps.speaking ? ", speaking" : ""));
     }
@@ -463,7 +728,7 @@ void GameAdapter::update() {
         cv.type = "ptr";
         uintptr_t cam = resolveAddress(cv, 0);
         float loc[3];
-        if (cam && rdBytes(cam + uintptr_t(camLocField_), loc, sizeof loc)) {
+        if (cam && rdBytes(cam + uintptr_t(camLocField_), loc, sizeof loc) && std::isfinite(loc[0])) {
             camera_.location = {loc[0], loc[1], loc[2]};
             if (camRotType_ == "rotator_int") {
                 int32_t r[3];
@@ -477,17 +742,52 @@ void GameAdapter::update() {
                 if (rdBytes(cam + uintptr_t(camRotField_), r, sizeof r)) { camera_.pitch = r[0]; camera_.yaw = r[1]; camera_.roll = r[2]; }
             }
             float fov = 0;
-            if (rd(cam + uintptr_t(camFovField_), fov) && fov > 1 && fov < 170) camera_.fovDeg = fov;
+            if (camFovField_ && rd(cam + uintptr_t(camFovField_), fov) && fov > 1 && fov < 170) camera_.fovDeg = fov;
             camera_.valid = true;
         }
     }
-    d.push_back(std::string("camera: ") + (camera_.valid ? "ok" : "not found"));
+    d.push_back(std::string("camera: ") + (camera_.valid ? "ok" : "not found (it is captured once the fight camera moves)"));
     d.push_back(std::string("match state: ") + (inMatchKnown_ ? (inMatch_ ? "in match" : "not in match") : "unknown"));
     diag_ = d;
 }
 
+void GameAdapter::gameThreadTick() {
+    if (!hideFn_) return;
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    using SetScaleFn = void (*)(void* obj, const float* scale);
+    auto fn = reinterpret_cast<SetScaleFn>(hideFn_);
+    for (int s = 0; s < 2; ++s) {
+        int state = hideState_[s].load();
+        if (state == 0) continue;
+        // Re-resolve on this thread: only touch an object that is still the player's character.
+        uintptr_t obj = resolveAddress(player_[s], s);
+        if (!obj || obj != hideObj_[s].load()) {
+            if (state == 2) hideState_[s] = 0;
+            continue;
+        }
+        float sc = state == 1 ? hideScale_ : 1.0f;
+        float v[3] = {sc, sc, sc};
+        fn(reinterpret_cast<void*>(obj), v);
+        if (state == 2) hideState_[s] = 0;
+    }
+}
+
 void GameAdapter::setOriginalHidden(int slot, bool hidden) {
     slot &= 1;
+    if (hideFn_) {
+        uintptr_t obj = 0;
+        if (hidden) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            obj = resolveAddress(player_[slot], slot);
+        }
+        if (hidden && obj) {
+            hideObj_[slot] = obj;
+            hideState_[slot] = 1;
+        } else if (hideState_[slot].load() == 1) {
+            hideState_[slot] = 2;  // restore normal scale once, on the game thread
+        }
+    }
     if (hidden) {
         uintptr_t mesh = meshPtr_[slot];
         if (!mesh || hideWrites_.empty()) return;

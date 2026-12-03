@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <random>
 #include <string>
@@ -12,6 +13,8 @@
 #include "Avatar.h"
 #include "BoneMap.h"
 #include "Json.h"
+#include "LayoutProbe.h"
+#include "ReferenceSkeleton.h"
 #include "Profile.h"
 #include "Retarget.h"
 #include "SteamLocator.h"
@@ -743,6 +746,161 @@ static void testSamples() {
     }
 }
 
+
+// ------------------------------------------------------------ layout probes
+// Fake process memory: a few blocks at fixed addresses.
+struct FakeMem {
+    std::deque<std::pair<uint64_t, std::vector<uint8_t>>> blocks;  // deque: add() keeps references valid
+    std::vector<uint8_t>& add(uint64_t at, size_t size) {
+        blocks.push_back({at, std::vector<uint8_t>(size, 0)});
+        return blocks.back().second;
+    }
+    MemReader reader() const {
+        return [this](uint64_t a, void* out, size_t n) {
+            for (auto& b : blocks)
+                if (a >= b.first && a + n <= b.first + b.second.size()) {
+                    std::memcpy(out, b.second.data() + (a - b.first), n);
+                    return true;
+                }
+            return false;
+        };
+    }
+};
+template <class T> static void put(std::vector<uint8_t>& b, size_t at, const T& v) { std::memcpy(b.data() + at, &v, sizeof(T)); }
+
+static void testLayoutProbe() {
+    std::printf("layout probes\n");
+    GameSkeleton ref = makeReferenceSkeleton(180.0f);
+    size_t n = ref.names.size();
+    // Bone-aligned frames, like real game rigs: each bone's X axis points at its first child.
+    std::vector<Xform> G(n), L(n);
+    for (size_t i = 0; i < n; ++i) {
+        int child = -1;
+        for (size_t c = 0; c < n; ++c) if (ref.parents[c] == int(i)) { child = int(c); break; }
+        Vec3 dir = child >= 0 ? ref.restGlobal[size_t(child)].t - ref.restGlobal[i].t : Vec3{1, 0, 0};
+        if (length(dir) < 1e-3f) dir = {0, 0, 1};
+        G[i] = Xform(fromTo({1, 0, 0}, normalize(dir)), ref.restGlobal[i].t);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        int p = ref.parents[i];
+        L[i] = p >= 0 ? G[size_t(p)].inverse() * G[i] : G[i];
+    }
+    std::vector<std::string> boneNames = ref.names;
+    NameResolver names = [&](int32_t idx, int32_t num) -> std::string {
+        if (num != 0 || idx < 100 || idx >= 100 + int(n)) return "";
+        return boneNames[size_t(idx - 100)];
+    };
+
+    for (int conjStored = 0; conjStored < 2; ++conjStored) {
+        FakeMem mem;
+        const uint64_t kObj = 0x100000, kData = 0x200000, kDecoy = 0x300000;
+        auto& obj = mem.add(kObj, 0x800);
+        auto& decoy = mem.add(kDecoy, n * 68);
+        for (size_t k = 0; k < decoy.size() / 4; ++k) put(decoy, k * 4, float(k) * 0.37f);
+        put(obj, 0x100, kDecoy); put(obj, 0x108, int32_t(n)); put(obj, 0x10C, int32_t(n));
+        put(obj, 0x2A0, kData); put(obj, 0x2A8, int32_t(n)); put(obj, 0x2AC, int32_t(n + 4));
+        // Inverse bind matrices (row-vector FMatrix), as UE3 keeps in USkeletalMesh::RefBasesInvMatrix.
+        const uint64_t kBind = 0x400000;
+        auto& bindMem = mem.add(kBind, n * 64);
+        put(obj, 0x3A0, kBind); put(obj, 0x3A8, int32_t(n)); put(obj, 0x3AC, int32_t(n));
+        for (size_t i = 0; i < n; ++i) {
+            Mat4 inv = G[i].toMat4().inverse();
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) put(bindMem, i * 64 + size_t(r * 4 + c) * 4, inv.m[c][r]);
+        }
+        // UE3 FMeshBone: Name(8) Flags(4) Orientation(16) Position(12) Length+Sizes(16) NumChildren(4) Parent(4) Color(4)
+        auto& recs = mem.add(kData, n * 68);
+        for (size_t i = 0; i < n; ++i) {
+            size_t b = i * 68;
+            put(recs, b + 0, int32_t(100 + i)); put(recs, b + 4, int32_t(0));
+            Quat q = conjStored && i > 0 ? L[i].r.conjugate() : L[i].r;
+            put(recs, b + 12, q.x); put(recs, b + 16, q.y); put(recs, b + 20, q.z); put(recs, b + 24, q.w);
+            put(recs, b + 28, L[i].t.x); put(recs, b + 32, L[i].t.y); put(recs, b + 36, L[i].t.z);
+            put(recs, b + 40, length(L[i].t));
+            int kids = 0;
+            for (size_t c = 0; c < n; ++c) kids += ref.parents[c] == int(i);
+            put(recs, b + 56, int32_t(kids));
+            put(recs, b + 60, int32_t(i == 0 ? 0 : ref.parents[i]));
+            put(recs, b + 64, uint32_t(0xFF8040FFu));
+        }
+        RefSkeletonLayout lay;
+        std::string log;
+        bool ok = probeRefSkeleton(mem.reader(), {0, kObj}, 0x800, int(n), names, lay, log);
+        CHECK(ok);
+        CHECK(lay.arrayField == 0x2A0);
+        CHECK(lay.stride == 68);
+        CHECK(lay.name == 0);
+        CHECK(lay.rotation == 12);
+        CHECK(lay.position == 28);
+        CHECK(lay.parent == 60);
+        GameSkeleton sk;
+        std::vector<Xform> restLocal;
+        std::string err;
+        CHECK(readRefSkeleton(mem.reader(), lay, names, sk, restLocal, err));
+        CHECK(sk.names == ref.names);
+        CHECK(sk.parents == ref.parents);
+        // This rig is ambiguous for the head/feet heuristic, which then keeps the UE3 default.
+        CHECK(!detectConjugateNonRoot(sk.parents, restLocal, sk.names, {0, 0, 1}));
+        std::vector<Xform> bind;
+        CHECK(probeBindPose(mem.reader(), {kObj}, 0x800, int(n), bind, log));
+        bool conj = !conjStored;
+        CHECK(conjugateFromBindPose(sk.parents, restLocal, bind, conj));
+        CHECK(conj == bool(conjStored));
+        buildRestGlobals(sk.parents, restLocal, conj, sk.restGlobal);
+        float maxErr = 0;
+        for (size_t i = 0; i < n; ++i) maxErr = std::max(maxErr, length(sk.restGlobal[i].t - ref.restGlobal[i].t));
+        CHECK_NEAR(maxErr, 0.0, 1e-3);
+
+        // Animated local atoms (stored in the same convention as the RefSkeleton).
+        std::vector<Xform> animLocal = L;
+        auto bend = [&](const char* nm, Vec3 axis, float a) {
+            for (size_t i = 0; i < n; ++i) if (ref.names[i] == nm) animLocal[i].r = (animLocal[i].r * Quat::axisAngle(axis, a)).normalized();
+        };
+        bend("Spine", {0, 0, 1}, 0.4f);
+        bend("LeftUpperArm", {0, 1, 0}, 0.9f);
+        bend("RightLowerLeg", {0, 1, 0}, -0.7f);
+        std::vector<Xform> expected = animLocal;
+        localToComponent(ref.parents, false, expected);
+        std::vector<Xform> atoms = animLocal;
+        if (conjStored) for (size_t i = 1; i < n; ++i) atoms[i].r = atoms[i].r.conjugate();
+        CHECK(atomsLookLocal(atoms, restLocal, sk));
+        bool atomConj = conj != atomsConjugatedVsRef(atoms, restLocal);
+        CHECK(atomConj == bool(conjStored));
+        localToComponent(sk.parents, atomConj, atoms);
+        float poseErr = 0;
+        for (size_t i = 0; i < n; ++i) poseErr = std::max(poseErr, length(atoms[i].t - expected[i].t));
+        CHECK_NEAR(poseErr, 0.0, 1e-3);
+        // Component-space atoms are recognised as such.
+        CHECK(!atomsLookLocal(expected, restLocal, sk));
+        // Undoing a hide-by-scale.
+        std::vector<Xform> tiny = expected;
+        scalePose(tiny, 0.01f);
+        float ratio = poseScaleRatio(tiny, sk);
+        CHECK_NEAR(ratio, 0.01, 1e-4);
+        scalePose(tiny, 1.0f / ratio);
+        CHECK_NEAR(length(tiny[6].t - expected[6].t), 0.0, 1e-2);
+    }
+
+    // Local-to-world matrix search.
+    {
+        FakeMem mem;
+        auto& obj = mem.add(0x500000, 0x400);
+        float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        put(obj, 0x80, ident);                       // identity at the origin: skipped
+        float skew[16] = {2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 5, 5, 1};
+        put(obj, 0x100, skew);                       // non-uniform scale: skipped
+        float l2w[16] = {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 100, -250, 0, 1};
+        put(obj, 0x1C0, l2w);
+        int64_t field = -1;
+        CHECK(probeLocalToWorld(mem.reader(), 0x500000, 0x400, field));
+        CHECK(field == 0x1C0);
+    }
+    uint8_t disp[4] = {0x28, 0x03, 0x00, 0x00};
+    CHECK(readDisplacement(disp, 4) == 0x328);
+    uint8_t neg[1] = {0xF0};
+    CHECK(readDisplacement(neg, 1) == -16);
+}
+
 int main() {
     testJson();
     testVrmLoad(1);
@@ -752,6 +910,7 @@ int main() {
     testVisemes();
     testClothing();
     testSteam();
+    testLayoutProbe();
     testSamples();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
