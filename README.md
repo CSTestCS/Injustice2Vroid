@@ -44,7 +44,7 @@ Replace the character you play in **Injustice 2 (Steam)** with a **VRoid / VRM a
 
 ## Install (one click)
 
-1. Download `Injustice2Vroid-Setup.exe` (from the GitHub Actions build artifacts / releases).
+1. Download [`dist/Injustice2Vroid-Setup.exe`](dist/Injustice2Vroid-Setup.exe) (also produced by the GitHub Actions build).
 2. Run it. It finds Injustice 2 through Steam automatically (or asks for the folder), installs the mod and lets you pick your `.vrm` file.
 3. Start the game and press **F8** to open the editor.
 
